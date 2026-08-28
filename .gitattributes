@@ -1,0 +1,8 @@
+# Nothing here that is not plain text may ever see end-of-line conversion.
+# mb.fx is the case that matters: Viking Conquest ships its effect compiled and
+# saved under a .fx name, so the extension alone does not say what a file is.
+*.fxo                     binary
+*.brf                     binary
+*.exe                     binary
+*.dll                     binary
+"Viking Conquest/mb.fx"   binary

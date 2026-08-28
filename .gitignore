@@ -1,0 +1,7 @@
+# Build outputs. The effects are published as release assets, not kept in the
+# repository: they are large, they do not delta, and every source revision would
+# add another full copy to the history. compile_fx.bat reproduces them byte for
+# byte from the sources next to it.
+mb_2a.fxo
+mb_2b.fxo
+Viking Conquest/mb.fx
