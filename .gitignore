@@ -2,6 +2,13 @@
 # repository: they are large, they do not delta, and every source revision would
 # add another full copy to the history. compile_fx.bat reproduces them byte for
 # byte from the sources next to it.
+mb_wse2_2a.fxo
+mb_wse2_2b.fxo
+
+# Outputs under the names the game and the modules use. Nothing builds these any
+# more - WSE2 looks for mb_wse2_* and prefers it, so there is no reason to produce
+# an effect that would have to overwrite a retail or module file. Kept here so a
+# leftover from an earlier checkout cannot be committed by accident.
 mb_2a.fxo
 mb_2b.fxo
 Viking Conquest/mb.fx

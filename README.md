@@ -19,10 +19,47 @@ This repository supplies effects that add them. Nothing else changes: every buil
 was checked name by name against the effect it replaces, and adds only those five plus
 the vertex shader they share.
 
+## Most people no longer need this
+
+A current WSE2 carries these effects itself, as `mb_wse2_2a.fxo` and `mb_wse2_2b.fxo`
+next to the executable, with per-module builds in `Modules\<module>`. The name belongs
+to WSE2, so nothing the game or a module shipped is replaced and there is nothing to
+install - the engine prefers its own effect on its own. Stock Warband, Napoleonic Wars,
+Viking Conquest and every module without an effect of its own are covered out of the box.
+
+What is left for this repository: **any other module that ships its own effect**. Those
+need a build made from *their* source, which only their author can produce. See
+Building from source.
+
+## How the engine chooses
+
+Asked first is whether the module ships an effect at all; when it does, nothing below
+the module folder is considered. Handing a module's materials an effect built elsewhere
+leaves every technique that module added unresolved, and an unresolved technique falls
+back to technique 0 - which renders as corruption rather than as an error.
+
+    1. <module>\mb_wse2_2a|2b.fxo    a build made from that module's source
+    2. <module>\mb.fx               the module's own, source or compiled
+    3. <module>\mb_2a|2b.fxo        the module's own - and the search stops here
+    4. mb_wse2_2a|2b.fxo            what WSE2 ships
+    5. mb_2a|2b.fxo                 what the game shipped
+
+`mb.fx` counts as the module's own effect whether it holds source or a compiled effect:
+`D3DXCreateEffectFromFile` takes either, and Viking Conquest ships a compiled one under
+that name.
+
+Setting `bUseWSE2Effect` to `false` in the `Graphics` section of `rgl_config.ini` drops
+steps 1 and 4, which is how a build that predates all of this behaved.
+
 ## Requirements
 
-A WSE2 build that carries `wse2_shaders.ini` and `wse2_shaders.brf`. `bUseShaderPairs`
-is on by default, and nothing needs to be added to `module.ini`.
+A WSE2 build that searches for `mb_wse2_*` and carries `wse2_shaders.ini` and
+`wse2_shaders.brf`. `bUseShaderPairs` and `bUseWSE2Effect` are both on by default, and
+nothing needs to be added to `module.ini`.
+
+Nothing here is built under the names the game or a module uses, so a build that predates
+that search cannot load these effects at all - there is no longer any route that works by
+overwriting a retail or module file.
 
 Copies of both are in this repository, at the root. They are the same files WSE2 ships,
 kept here so the table the effects were built against can be read alongside them, and so
@@ -30,28 +67,29 @@ a build that predates them can be brought up to date: put `wse2_shaders.ini` nex
 executable and `wse2_shaders.brf` in `CommonRes`. On a current build there is no need to
 touch either - whatever the WSE2 install already has is what gets used.
 
-Without this patch WSE2 works normally - those five pairs are reported as unavailable
-in the log and the rest of the table does its job.
+Without any of these effects WSE2 works normally - those five pairs are reported as
+unavailable in the log and the rest of the table does its job.
 
 ## Which build to take
 
-The effect is per module, because the engine prefers `<module>\mb.fx` and `<module>\mb_2a.fxo` over the copies in the
-Warband folder. Roughly half the modules in circulation ship their own.
+Only if you are covering a module WSE2 does not ship a build for.
 
 | Target | Take | Copy to |
 | --- | --- | --- |
-| Stock Warband, and any module without its own effect | `mb_2a.fxo`, `mb_2b.fxo` | the Warband folder |
-| Napoleonic Wars | `mb_2a.fxo`, `mb_2b.fxo`, `wse2_shaders.ini` | `Modules\Napoleonic Wars` |
-| Viking Conquest | `mb.fx` | `Modules\Viking Conquest` |
+| Stock Warband, and any module without its own effect | `mb_wse2_2a.fxo`, `mb_wse2_2b.fxo` | the Warband folder |
+| Napoleonic Wars | `mb_wse2_2a.fxo`, `mb_wse2_2b.fxo`, `wse2_shaders.ini` | `Modules\Napoleonic Wars` |
+| Viking Conquest | `mb_wse2_2a.fxo`, `mb_wse2_2b.fxo` | `Modules\Viking Conquest` |
 
 The built effects are on the releases page, one archive per target. The repository
 itself holds the sources they are built from - see Building from source below.
 
-Keep a copy of whatever you overwrite.
+Nothing in that table overwrites anything.
 
 Napoleonic Wars brings its own pairing table because it added a whole layer of skinning
 shaders the shipped one knows nothing about - 79 pairs against 58. Viking Conquest needs
 no table of its own: the shipped one is already correct for it, character for character.
+Viking Conquest built only a `ps_2_a` effect and served both pixel shader profiles from
+it; both profiles are built here, so `ps_2_b`-only hardware gets an effect meant for it.
 Per-target details are in each folder, in `readme.txt` or in the table's own header.
 
 **Do not copy the root build into a module folder that ships its own effect.** It is the
@@ -62,6 +100,11 @@ a build of its own, not this one.
 ## Checking that it took
 
 In `rgl_log.txt`:
+
+    EFFECT file=mb_wse2_2a.fxo
+
+That line names the effect the search settled on, so it says which of the five steps
+above won. A bare `mb_2a.fxo` means no WSE2 effect was found at all.
 
     SHADER PAIRS file=... accepted=58 rejected=0 unavailable=0
 
@@ -85,6 +128,10 @@ The builds are reproducible: running `compile_fx.bat` on an unchanged source pro
 an effect byte for byte identical to the one published, so a release asset can be
 checked against the sources it claims to come from.
 
+To cover a module that ships its own effect, start from that module's own shader source,
+add the five techniques, and build it under the `mb_wse2_*` names - then it drops into
+the module folder without replacing anything the module shipped.
+
 ## Sources
 
 The root `mbsrc.fx` is the retail Warband shader source. The sources under
@@ -94,7 +141,7 @@ builds can be reproduced and audited; apart from the added techniques they are u
 ## Layout
 
     mbsrc.fx                     retail Warband shader source, techniques added
-    compile_fx.bat               builds mb_2a.fxo and mb_2b.fxo from it
+    compile_fx.bat               builds mb_wse2_2a.fxo and mb_wse2_2b.fxo from it
     fx_configuration.h           needed to compile, unchanged from the game
     fxc.exe, D3Dcompiler_47.dll  the shader compiler
 
