@@ -196,6 +196,13 @@
 	float4 debug_vector = {0,0,0,1};
 	
 	float spec_coef = 1.0f;	//valid value after module_data!
+	// The distance at which grass fades out, in metres. This was a literal 50 inside
+	// vs_grass and its variants. The engine sends the configured grass draw distance
+	// here, never below 50, and reads the same value back for the terrain generator's
+	// block radius, so the two cannot drift. The default is load-bearing: an engine
+	// that knows nothing of this uniform leaves it at 50, and grass behaves exactly as
+	// it always did.
+	float grass_detail = 50.0f;
 	
 	
 	static const float map_normal_detail_factor = 1.4f;
@@ -7546,7 +7553,7 @@ VS_OUTPUT_FLORA vs_grass(uniform const int PcfMode, float4 vPosition : POSITION,
 	float d = length(P);
 	Out.Fog = get_fog_amount_new(d, vWorldPos.z);
 
-	Out.Color.a = min(1.0f,(1.0f - (d / 50.0f)) * 2.0f);
+	Out.Color.a = min(1.0f,(1.0f - (d / grass_detail)) * 2.0f);
 
 	return Out;
 }
@@ -7613,7 +7620,7 @@ VS_OUTPUT_FLORA_NO_SHADOW vs_grass_no_shadow(float4 vPosition : POSITION, float4
 	float d = length(P);
 	Out.Fog = get_fog_amount_new(d, vWorldPos.z);
 
-	Out.Color.a = min(1.0f,(1.0f - (d / 50.0f)) * 2.0f);
+	Out.Color.a = min(1.0f,(1.0f - (d / grass_detail)) * 2.0f);
 
 	return Out;
 }
@@ -7944,7 +7951,7 @@ VS_OUTPUT_FLORA_SEASON vs_flora_season_grass(uniform const int PcfMode, float4 v
 	float d = length(P);
 	Out.Fog = get_fog_amount_new(d, vWorldPos.z);
 	
-	Out.Color.a *= min(1.0f,(1.0f - (d / 50.0f)) * 2.0f);
+	Out.Color.a *= min(1.0f,(1.0f - (d / grass_detail)) * 2.0f);
 
 	return Out;
 }
@@ -8042,7 +8049,7 @@ float4 vWorldPos = (float4)mul(matWorld,vPosition);
 	float d = length(P);
 	Out.Fog = get_fog_amount_new(d, vWorldPos.z);
 	
-	Out.Color.a = min(1.0f,(1.0f - (d / 50.0f)) * 2.0f);
+	Out.Color.a = min(1.0f,(1.0f - (d / grass_detail)) * 2.0f);
 
 	return Out;
 }

@@ -127,6 +127,13 @@ sampler NormalSampler : register(s2) = sampler_state {
     float4 vMaterialColor2;
     
     float spec_coef = 1.0f;	//valid value after module_data!
+    // The distance at which grass fades out, in metres. This was a literal 50 inside
+    // vs_grass and its variants. The engine sends the configured grass draw distance
+    // here, never below 50, and reads the same value back for the terrain generator's
+    // block radius, so the two cannot drift. The default is load-bearing: an engine
+    // that knows nothing of this uniform leaves it at 50, and grass behaves exactly as
+    // it always did.
+    float grass_detail = 50.0f;
     float4 vSpecularColor = float4(5, 5, 5, 5);
     
     float fMaterialPower = 16.f;
@@ -6800,7 +6807,7 @@ VS_OUTPUT_FLORA vs_grass(uniform const int PcfMode, float4 vPosition : POSITION,
   float d = distance(vCameraPos.xyz, vWorldPos.xyz);
 	Out.Fog = get_fog_amount(d);
 
-	Out.Color.a = min(1.0h,(1.0h - (d / 50.0h)) * 2.0h);
+	Out.Color.a = min(1.0h,(1.0h - (d / grass_detail)) * 2.0h);
 
 	return Out;
 }
@@ -6882,7 +6889,7 @@ VS_OUTPUT_FLORA_NO_SHADOW vs_grass_no_shadow(float4 vPosition : POSITION, float4
   float d = distance(vCameraPos.xyz, vWorldPos.xyz);
 	Out.Fog = get_fog_amount(d);
 
-	Out.Color.a = min(1.0h,(1.0h - (d / 50.0h)) * 2.0h);
+	Out.Color.a = min(1.0h,(1.0h - (d / grass_detail)) * 2.0h);
 
 	return Out;
 }
