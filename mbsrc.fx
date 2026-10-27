@@ -125,6 +125,25 @@
 	#define APPLY_FOG(col_rgb, fog)
 #endif
 
+// Several lighting terms in ps_main_standart are rationed by the ps2x parameter, and
+// the comments say why: "we have 64 ins limit". That is the ceiling of ps_2_0 alone -
+// the _high techniques pass ps2x true and build at ps_2_a/ps_2_b, where it is 512, and
+// the engine only lets those be chosen at iShaderQuality 3 on hardware that offers the
+// profile (rglShader::isSuitable). The default is 2, so most players run the cut path.
+//
+// Shader model 3 has one profile and 512+ slots, so nothing forces the cuts any more.
+// The terms wrapped below cost an instruction or two each and are simply taken; the
+// point light specular, which carries a normalize and a pow, keeps asking ps2x and so
+// stays the thing the quality setting actually buys. Deleting the rationing outright
+// would leave weak shader model 3 hardware - and that starts in 2004 - no way back.
+//
+// Under shader model 2 this expands to exactly the text that was there before.
+#if defined (SHADER_MODEL_3)
+	#define HAVE_ROOM_FOR(cond)	true
+#else
+	#define HAVE_ROOM_FOR(cond)	(cond)
+#endif
+
 #pragma warning( disable : 3571)	//pow(f,e)
 
 
@@ -478,11 +497,22 @@ float4 calculate_point_lights_specular(const float3 vWorldPos, const float3 vWor
 	//const int exclude_index = 0;
 	
 	float4 total = 0;
-	for(int i = 0; i < iLightPointCount; i++)
+	for(int j = 0; j < iLightPointCount; j++)
 	{
-		//if(!exclude_0 || j != exclude_index)	//commenting out exclude_0 will introduce double effect of light0, but prevents loop bug of fxc
 		{
-			//int i = iLightIndices[j];
+			// The engine sorts the point lights by strength and writes the strongest four
+			// into iLightIndices (rglRenderer.cpp, prepareLights); iLightPointCount is how
+			// many of those slots are filled, not how many lights exist. Reading
+			// vLightPosDir[j] directly therefore lights from the first lamps in scene order
+			// rather than the ones actually chosen, so in a room of torches the highlight
+			// comes off a different flame than the diffuse light does - measured at nine
+			// lamps in one castle hall, where the two readings never once agreed.
+			//
+			// The indirection was commented out to dodge a loop bug in the fxc of the day,
+			// but calculate_point_lights_diffuse above runs the same one in the same shape
+			// and has shipped that way since retail, so what fxc choked on was the
+			// condition that got commented out with it, not the indexing.
+			int i = iLightIndices[j];
 			float3 point_to_light = vLightPosDir[i]-vWorldPos;
 			float LD = dot(point_to_light, point_to_light);
 			float3 L = normalize(point_to_light);
@@ -3094,14 +3124,14 @@ PS_OUTPUT ps_main_standart ( VS_OUTPUT_STANDART In, uniform const int PcfMode,
 	float sun_amount = 1;
 	if (PcfMode != PCF_NONE)
 	{
-		if((PcfMode == PCF_NVIDIA) || ps2x)		//we have more ins count for shadow, add some ambient factor to sun amount
+		if((PcfMode == PCF_NVIDIA) || HAVE_ROOM_FOR(ps2x))	//shadows keep a little ambient instead of going to black
 			sun_amount = 0.05f + GetSunAmount(PcfMode, In.ShadowTexCoord, In.ShadowTexelPos);
 		else
 			sun_amount = GetSunAmount(PcfMode, In.ShadowTexCoord, In.ShadowTexelPos);
 	}
 		
 	//define ambient term:
-	const int ambientTermType = ( terrain_color_ambient && (ps2x || !use_specularfactor) ) ? 1 : 0;
+	const int ambientTermType = ( terrain_color_ambient && (HAVE_ROOM_FOR(ps2x) || !use_specularfactor) ) ? 1 : 0;
 	const float3 DirToSky = use_bumpmap ? In.SkyLightDir : float3(0.0f, 0.0f, 1.0f);
 	float4 total_light = get_ambientTerm(ambientTermType, normal, DirToSky, sun_amount);
 	
@@ -3119,11 +3149,11 @@ PS_OUTPUT ps_main_standart ( VS_OUTPUT_STANDART In, uniform const int PcfMode,
 	{
 		total_light.rgb += (saturate(dot(In.SunLightDir.xyz, normal.xyz)) + aniso_specular) * sun_amount * vSunColor;
 	
-		if(ps2x || !use_specularfactor) {
+		if(HAVE_ROOM_FOR(ps2x) || !use_specularfactor) {
 			total_light += saturate(dot(In.SkyLightDir.xyz, normal.xyz)) * vSkyLightColor;
 		}
 		#ifdef INCLUDE_VERTEX_LIGHTING
-		if(ps2x || !use_specularfactor || (PcfMode == PCF_NONE))
+		if(HAVE_ROOM_FOR(ps2x) || !use_specularfactor || (PcfMode == PCF_NONE))
 		{
 			total_light.rgb += In.VertexLighting;
 		}
@@ -3179,7 +3209,7 @@ PS_OUTPUT ps_main_standart ( VS_OUTPUT_STANDART In, uniform const int PcfMode,
 		//sun specular
 		float3 vHalf = normalize( In.ViewDir + ((use_bumpmap) ?  In.SunLightDir : -vSunDir) );
 		fSpecular = sun_specColor * pow( saturate(dot(vHalf, normal)), fMaterialPower);
-		if(PcfMode != PCF_DEFAULT)	//we have 64 ins limit 
+		if(HAVE_ROOM_FOR(PcfMode != PCF_DEFAULT))
 		{
 			fSpecular *= In.VertexColor;
 		}

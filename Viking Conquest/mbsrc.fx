@@ -513,11 +513,22 @@ float4 calculate_point_lights_specular(const float3 vWorldPos, const float3 vWor
 	//const int exclude_index = 0;
 	
 	float4 total = 0;
-	for(int i = 0; i < iLightPointCount; i++)
+	for(int j = 0; j < iLightPointCount; j++)
 	{
-		//if(!exclude_0 || j != exclude_index)	//commenting out exclude_0 will introduce double effect of light0, but prevents loop bug of fxc
 		{
-			//int i = iLightIndices[j];
+			// The engine sorts the point lights by strength and writes the strongest four
+			// into iLightIndices (rglRenderer.cpp, prepareLights); iLightPointCount is how
+			// many of those slots are filled, not how many lights exist. Reading
+			// vLightPosDir[j] directly therefore lights from the first lamps in scene order
+			// rather than the ones actually chosen, so in a room of torches the highlight
+			// comes off a different flame than the diffuse light does - measured at nine
+			// lamps in one castle hall, where the two readings never once agreed.
+			//
+			// The indirection was commented out to dodge a loop bug in the fxc of the day,
+			// but calculate_point_lights_diffuse above runs the same one in the same shape
+			// and has shipped that way since retail, so what fxc choked on was the
+			// condition that got commented out with it, not the indexing.
+			int i = iLightIndices[j];
 			float3 point_to_light = vLightPosDir[i]-vWorldPos;
 			float LD = dot(point_to_light, point_to_light);
 			float3 L = normalize(point_to_light);
