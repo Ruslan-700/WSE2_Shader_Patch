@@ -71,8 +71,21 @@
 
 
 //put this to un-reachable code blocks..
-#define GIVE_ERROR_HERE {for(int i = 0; i < 1000; i++)		{Output.RGBColor *= Output.RGBColor;}}
-#define GIVE_ERROR_HERE_VS {for(int i = 0; i < 1000; i++)		{Out.Pos *= Out.Pos;}}
+//
+// The loop is not meant to run. It is meant to overrun the 64 instruction budget of
+// ps_2_0 and fail the build, so that a technique which makes one of these branches
+// reachable cannot ship quietly. Shader model 3 has room for a thousand iterations,
+// and fxc accepts that many slots without a word, so there the same text costs frames
+// instead of failing - no instruction limit can be made to trip at ps_3_0 either, with
+// or without [unroll]. So shader model 3 marks the pixel instead: one instruction, in a
+// branch that folds away in every shipped permutation, and magenta is not missed.
+#if defined (SHADER_MODEL_3)
+	#define GIVE_ERROR_HERE {Output.RGBColor = float4(1, 0, 1, 1);}
+	#define GIVE_ERROR_HERE_VS {Out.Pos = float4(0, 0, 0, 1);}
+#else
+	#define GIVE_ERROR_HERE {for(int i = 0; i < 1000; i++)		{Output.RGBColor *= Output.RGBColor;}}
+	#define GIVE_ERROR_HERE_VS {for(int i = 0; i < 1000; i++)		{Out.Pos *= Out.Pos;}}
+#endif
 
 //#define NO_GAMMA_CORRECTIONS
 
@@ -494,11 +507,23 @@ float4 calculate_point_lights_diffuse(const float3 vWorldPos, const float3 vWorl
 
 float4 calculate_point_lights_specular(const float3 vWorldPos, const float3 vWorldN, const float3 vWorldView, const bool exclude_0)
 {
-	//const int exclude_index = 0;
+	const int exclude_index = 0;
 	
 	float4 total = 0;
 	for(int j = 0; j < iLightPointCount; j++)
 	{
+		// Slot 0 is the strongest lamp, and the pixel shader already works its specular
+		// out per pixel from In.PointLightDir - normal mapped, and damped by 0.5 against
+		// the highlight popping when the strongest lamp changes. Summing it here too laid
+		// a second, undamped copy over that one, worked out at the vertex and stretched
+		// across the triangle, so it ignored the normal map and drowned out the damping it
+		// was supposed to respect. The callers passing exclude_0 are exactly the ones whose
+		// pixel shader runs that per pixel term.
+		//
+		// This only became meaningful with the indirection below restored: while the loop
+		// walked vLightPosDir by position, "slot 0" named a different lamp here than it did
+		// in the pixel shader, and skipping it would have dropped the wrong one.
+		if(!exclude_0 || j != exclude_index)
 		{
 			// The engine sorts the point lights by strength and writes the strongest four
 			// into iLightIndices (rglRenderer.cpp, prepareLights); iLightPointCount is how

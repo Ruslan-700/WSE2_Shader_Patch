@@ -510,11 +510,23 @@ float4 calculate_point_lights_diffuse(const float3 vWorldPos, const float3 vWorl
 
 float4 calculate_point_lights_specular(const float3 vWorldPos, const float3 vWorldN, const float3 vWorldView, const bool exclude_0)
 {
-	//const int exclude_index = 0;
+	const int exclude_index = 0;
 	
 	float4 total = 0;
 	for(int j = 0; j < iLightPointCount; j++)
 	{
+		// Slot 0 is the strongest lamp, and the pixel shader already works its specular
+		// out per pixel from In.PointLightDir - normal mapped, and damped by 0.5 against
+		// the highlight popping when the strongest lamp changes. Summing it here too laid
+		// a second, undamped copy over that one, worked out at the vertex and stretched
+		// across the triangle, so it ignored the normal map and drowned out the damping it
+		// was supposed to respect. The callers passing exclude_0 are exactly the ones whose
+		// pixel shader runs that per pixel term.
+		//
+		// This only became meaningful with the indirection below restored: while the loop
+		// walked vLightPosDir by position, "slot 0" named a different lamp here than it did
+		// in the pixel shader, and skipping it would have dropped the wrong one.
+		if(!exclude_0 || j != exclude_index)
 		{
 			// The engine sorts the point lights by strength and writes the strongest four
 			// into iLightIndices (rglRenderer.cpp, prepareLights); iLightPointCount is how
