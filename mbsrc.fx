@@ -145,16 +145,37 @@
 // profile (rglShader::isSuitable). The default is 2, so most players run the cut path.
 //
 // Shader model 3 has one profile and 512+ slots, so nothing forces the cuts any more.
-// The terms wrapped below cost an instruction or two each and are simply taken; the
-// point light specular, which carries a normalize and a pow, keeps asking ps2x and so
-// stays the thing the quality setting actually buys. Deleting the rationing outright
-// would leave weak shader model 3 hardware - and that starts in 2004 - no way back.
+// The terms wrapped below cost an instruction or two each and are simply taken.
+//
+// The expensive one, the strongest lamp worked out per pixel, was meant to stay behind
+// the quality setting. It could not: once the vertex sum of the other lamps got its own
+// interpolator and started arriving outdoors, that sum leaves the strongest lamp out,
+// so the per pixel term has to run wherever the sum does or the brightest of the four
+// goes missing. The vertex shader cannot be told which, since ps2x is a pixel shader
+// parameter and the vertex shaders are shared through precompiled lists.
+//
+// So under shader model 3 the quality setting no longer changes this shader at all:
+// 110 slots either way, for a bump mapped specular material with shadows on. It still
+// selects different technique records through the alternatives chain, which is a
+// different axis, and new content of its own is for a later phase.
 //
 // Under shader model 2 this expands to exactly the text that was there before.
 #if defined (SHADER_MODEL_3)
 	#define HAVE_ROOM_FOR(cond)	true
 #else
 	#define HAVE_ROOM_FOR(cond)	(cond)
+#endif
+
+// For VS_OUTPUT_STANDART alone, whose ShadowTexelPos gave its slot to the point light
+// specular. That field was only ever ShadowTexCoord.xy scaled by a uniform, and
+// GetSunAmount takes frac() of it; scaling by a constant commutes with interpolation,
+// perspective correction included, so working it out here costs one multiply and gives
+// the same number the vertex shader used to hand over. The other structures keep their
+// own field - they have nothing to spend the slot on.
+#if defined (SHADER_MODEL_3)
+	#define STANDART_SHADOW_TEXEL_POS(In)	((In).ShadowTexCoord.xy * fShadowMapSize)
+#else
+	#define STANDART_SHADOW_TEXEL_POS(In)	((In).ShadowTexelPos)
 #endif
 
 #pragma warning( disable : 3571)	//pow(f,e)
@@ -2806,7 +2827,13 @@ struct VS_OUTPUT_STANDART
 	float4 PointLightDir		: TEXCOORD3;
 	#endif
 	float4 ShadowTexCoord		: TEXCOORD4;
+#if defined (SHADER_MODEL_3)
+	// The specular of the point lights, which under shader model 2 has to ride inside
+	// ShadowTexCoord and is therefore only available where that is free, indoors.
+	float3 PointLightSpecular	: TEXCOORD5;
+#else
 	float2 ShadowTexelPos		: TEXCOORD5;
+#endif
 	float3 ViewDir				: TEXCOORD6;
 };
 
@@ -2931,10 +2958,17 @@ VS_OUTPUT_STANDART vs_main_standart (uniform const int PcfMode, uniform const bo
 		Out.ViewDir =  mul(TBNMatrix, viewdir);
 		
 		#ifndef USE_LIGHTING_PASS
+#if defined (SHADER_MODEL_3)
+		// Its own slot, so it is written whatever the shadow mode. Outdoors this used
+		// to be dropped because ShadowTexCoord was carrying real shadow coordinates,
+		// which is why a fire throws no highlight there today.
+		Out.PointLightSpecular = calculate_point_lights_specular(vWorldPos, vWorldN, viewdir, true).rgb;
+#else
 		if (PcfMode == PCF_NONE)
 		{
 			Out.ShadowTexCoord = calculate_point_lights_specular(vWorldPos, vWorldN, viewdir, true);
 		}
+#endif
 		#endif
 	}
 	else {
@@ -2961,7 +2995,9 @@ VS_OUTPUT_STANDART vs_main_standart (uniform const int PcfMode, uniform const bo
 		Out.ShadowTexCoord = ShadowPos;
 		Out.ShadowTexCoord.z /= ShadowPos.w;
 		Out.ShadowTexCoord.w = 1.0f;
+#if !defined (SHADER_MODEL_3)
 		Out.ShadowTexelPos = Out.ShadowTexCoord * fShadowMapSize;
+#endif
 		//shadow mapping variables end
 	}
 	
@@ -3083,10 +3119,17 @@ VS_OUTPUT_STANDART vs_main_standart_Instanced (uniform const int PcfMode, unifor
 		Out.ViewDir =  mul(TBNMatrix, viewdir);
 		
 		#ifndef USE_LIGHTING_PASS
+#if defined (SHADER_MODEL_3)
+		// Its own slot, so it is written whatever the shadow mode. Outdoors this used
+		// to be dropped because ShadowTexCoord was carrying real shadow coordinates,
+		// which is why a fire throws no highlight there today.
+		Out.PointLightSpecular = calculate_point_lights_specular(vWorldPos, vWorldN, viewdir, true).rgb;
+#else
 		if (PcfMode == PCF_NONE)
 		{
 			Out.ShadowTexCoord = calculate_point_lights_specular(vWorldPos, vWorldN, viewdir, true);
 		}
+#endif
 		#endif
 	}
 	else {
@@ -3113,7 +3156,9 @@ VS_OUTPUT_STANDART vs_main_standart_Instanced (uniform const int PcfMode, unifor
 		Out.ShadowTexCoord = ShadowPos;
 		Out.ShadowTexCoord.z /= ShadowPos.w;
 		Out.ShadowTexCoord.w = 1.0f;
+#if !defined (SHADER_MODEL_3)
 		Out.ShadowTexelPos = Out.ShadowTexCoord * fShadowMapSize;
+#endif
 		//shadow mapping variables end
 	}
 	
@@ -3150,9 +3195,9 @@ PS_OUTPUT ps_main_standart ( VS_OUTPUT_STANDART In, uniform const int PcfMode,
 	if (PcfMode != PCF_NONE)
 	{
 		if((PcfMode == PCF_NVIDIA) || HAVE_ROOM_FOR(ps2x))	//shadows keep a little ambient instead of going to black
-			sun_amount = 0.05f + GetSunAmount(PcfMode, In.ShadowTexCoord, In.ShadowTexelPos);
+			sun_amount = 0.05f + GetSunAmount(PcfMode, In.ShadowTexCoord, STANDART_SHADOW_TEXEL_POS(In));
 		else
-			sun_amount = GetSunAmount(PcfMode, In.ShadowTexCoord, In.ShadowTexelPos);
+			sun_amount = GetSunAmount(PcfMode, In.ShadowTexCoord, STANDART_SHADOW_TEXEL_POS(In));
 	}
 		
 	//define ambient term:
@@ -3241,13 +3286,22 @@ PS_OUTPUT ps_main_standart ( VS_OUTPUT_STANDART In, uniform const int PcfMode,
 		
 		if(use_bumpmap) 
 		{
+#if defined (SHADER_MODEL_3)
+			// No longer confined to the indoor case where ShadowTexCoord happened to be
+			// free: this is the highlight a fire throws on armour outdoors, which until now
+			// did not exist at all.
+			fSpecular.rgb += specColor.rgb * In.PointLightSpecular;
+#else
 			if(PcfMode == PCF_NONE)	//add point lights' specular color for indoors
 			{
 				fSpecular.rgb += specColor * In.ShadowTexCoord.rgb;	//ShadowTexCoord => point lights specular! (calculate_point_lights_specular)
 			}
+#endif
 			
-			//add more effects for ps2a version:
-			if(ps2x || (PcfMode == PCF_NONE)) {
+			// The strongest lamp is worked out per pixel just below, and the vertex sum
+			// above leaves it out for exactly that reason. So wherever that sum is added,
+			// this has to run too, or the brightest of the four goes missing.
+			if(HAVE_ROOM_FOR(ps2x) || (PcfMode == PCF_NONE)) {
 			
 				#ifndef USE_LIGHTING_PASS 
 				//effective point light specular
@@ -3293,7 +3347,7 @@ PS_OUTPUT ps_main_standart_old_good( VS_OUTPUT_STANDART In, uniform const int Pc
 	float sun_amount = 1;
 	if (PcfMode != PCF_NONE)
 	{
-		sun_amount = 0.03f + GetSunAmount(PcfMode, In.ShadowTexCoord, In.ShadowTexelPos);
+		sun_amount = 0.03f + GetSunAmount(PcfMode, In.ShadowTexCoord, STANDART_SHADOW_TEXEL_POS(In));
 	}
 
 	float3 normal = (2.0f * tex2D(NormalTextureSampler, In.Tex0) - 1.0f);
@@ -4044,7 +4098,9 @@ VS_OUTPUT_STANDART vs_main_standart_face_mod (uniform const int PcfMode,
 		Out.ShadowTexCoord = ShadowPos;
 		Out.ShadowTexCoord.z /= ShadowPos.w;
 		Out.ShadowTexCoord.w = 1.0f;
+#if !defined (SHADER_MODEL_3)
 		Out.ShadowTexelPos = Out.ShadowTexCoord * fShadowMapSize;
+#endif
 	}
 
 	if(use_bumpmap) {
@@ -4127,7 +4183,7 @@ PS_OUTPUT ps_main_standart_face_mod( VS_OUTPUT_STANDART In, uniform const int Pc
 	float sun_amount = 1;
 	if (PcfMode != PCF_NONE)
 	{
-		sun_amount = GetSunAmount(PcfMode, In.ShadowTexCoord, In.ShadowTexelPos);
+		sun_amount = GetSunAmount(PcfMode, In.ShadowTexCoord, STANDART_SHADOW_TEXEL_POS(In));
 	}
 	
 	if(use_bumpmap)
