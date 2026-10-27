@@ -4,6 +4,7 @@
 # byte from the sources next to it.
 mb_wse2_2a.fxo
 mb_wse2_2b.fxo
+mb_wse2_3_0.fxo
 
 # Outputs under the names the game and the modules use. Nothing builds these any
 # more - WSE2 looks for mb_wse2_* and prefers it, so there is no reason to produce

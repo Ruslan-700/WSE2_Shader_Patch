@@ -14,14 +14,40 @@
 // compile_fx.bat:
 // ------------------------------
 // @echo off
-// fxc /D PS_2_X=ps_2_a /T fx_2_0 /Fo mb_2a.fxo mb.fx
-// fxc /D PS_2_X=ps_2_b /T fx_2_0 /Fo mb_2b.fxo mb.fx
+// fxc /D PS_2_X=ps_2_a    /T fx_2_0 /Fo mb_wse2_2a.fxo  mbsrc.fx
+// fxc /D PS_2_X=ps_2_b    /T fx_2_0 /Fo mb_wse2_2b.fxo  mbsrc.fx
+// fxc /D SHADER_MODEL_3   /T fx_2_0 /Fo mb_wse2_3_0.fxo mbsrc.fx
 // pause>nul
 ///////////////////////////////////////////////////////////////////////////////////
 
 
-#if !defined (PS_2_X)
-	#error "define high quality shader profile: PS_2_X ( ps_2_b or ps_2_a )"
+///////////////////////////////////////////////////////////////////////////////////
+// Shader model. The compile profiles are named below by the job they do rather than
+// by a version, so that one source yields both the shader model 2 pair and a shader
+// model 3 build from the same technique declarations.
+//
+// SHADER_MODEL_3 collapses all four onto vs_3_0/ps_3_0. Nothing is left to choose
+// between there: the split only ever existed to work around the 64 instruction
+// ceiling of ps_2_0 and the registers ps_2_a adds, and a card that runs ps_3_0 runs
+// every shader here. An effect holding ps_3_0 shaders will not load at all below
+// shader model 3, which is why it is built under a name of its own and the two go
+// out side by side - see compile_fx.bat.
+#if defined (SHADER_MODEL_3)
+	#define VS_PROFILE			vs_3_0
+	#define VS_PROFILE_EXT		vs_3_0
+	#define PS_PROFILE			ps_3_0
+	#define PS_PROFILE_EXT		ps_3_0
+	#define PS_PROFILE_HIGH		ps_3_0
+#else
+	#if !defined (PS_2_X)
+		#error "define high quality shader profile: PS_2_X ( ps_2_b or ps_2_a ), or SHADER_MODEL_3"
+	#endif
+
+	#define VS_PROFILE			vs_2_0	// what nearly every vertex shader builds at
+	#define VS_PROFILE_EXT		vs_2_a	// the NVIDIA PCF vertex shaders, which outgrow vs_2_0
+	#define PS_PROFILE			ps_2_0	// the baseline pixel shader profile
+	#define PS_PROFILE_EXT		ps_2_a	// the NVIDIA PCF pixel shaders
+	#define PS_PROFILE_HIGH		PS_2_X	// ps_2_a or ps_2_b by build, where ps_2_0 falls short
 #endif
 
 #include "fx_configuration.h"	// source code dependent configration definitions..
@@ -65,6 +91,38 @@
 	#define INITIALIZE_OUTPUT(structure, var)	structure var;
 #else
 	#define INITIALIZE_OUTPUT(structure, var)	structure var = (structure)0;
+#endif
+
+// Shader model 2 clamped COLOR interpolators to [0,1] in hardware, on write, and this
+// shader leans on it: every "Out.Color = min(1, vMaterialColor * vColor * diffuse_light)"
+// below is commented out with the unclamped line live under it, because the clamp was
+// free and the min cost an instruction out of 64. Shader model 3 has generic output
+// registers and does not clamp them, so diffuse_light - a sum of ambient, second light
+// and sky light - arrives above 1 and blows the surface out to white; the world map
+// shows it first because that sum is largest there. Applied before each return rather
+// than at the writes, so anything done to the member afterwards is covered as well.
+#if defined (SHADER_MODEL_3)
+	#define CLAMP_COLOR_OUTPUT(c)	(c) = saturate(c)
+#else
+	#define CLAMP_COLOR_OUTPUT(c)
+#endif
+
+// Shader model 2 had a fixed function stage blend the pixel shader output towards
+// D3DRS_FOGCOLOR, driven by the dedicated oFog output register of the vertex shader -
+// which a pixel shader could not even read (ps_2_x rejects a FOG input semantic).
+// Shader model 3 has no such stage: the factor still arrives, now as an ordinary input
+// register, but nothing consumes it, so fog simply vanishes with no error anywhere.
+// The blend is therefore done here, last, after gamma, because that is where the fixed
+// function stage sat - on the final colour, in the render target's own space.
+//
+// vFogColor.a mirrors D3DRS_FOGENABLE rather than being a separate switch. Both are
+// written from the one place the engine changes that render state, which is what keeps
+// this applying to exactly the draws the fixed function stage applied to - including
+// the passes where fog was off and this has to do nothing.
+#if defined (SHADER_MODEL_3)
+	#define APPLY_FOG(col_rgb, fog)	(col_rgb) = lerp(vFogColor.rgb, (col_rgb), saturate(lerp(1.0f, (fog), vFogColor.a)))
+#else
+	#define APPLY_FOG(col_rgb, fog)
 #endif
 
 #pragma warning( disable : 3571)	//pow(f,e)
@@ -130,6 +188,16 @@
 ////////////////////////////////////////
 #ifdef PER_SCENE_CONSTANTS
 	float fFogDensity = 0.05f;
+	// Only shader model 3 blends fog itself and so only it declares the colour; leaving
+	// the parameter out of the shader model 2 effect keeps that build byte for byte the
+	// one published before any of this, and leaves the engine a NULL handle to read as
+	// 'this effect does not want a fog colour'.
+#if defined (SHADER_MODEL_3)
+	// rgb: D3DRS_FOGCOLOR, in the render target's space, so no gamma is applied to it.
+	// a: D3DRS_FOGENABLE. Zero by default so that an engine which never sets it draws
+	// without fog rather than through an undefined colour.
+	float4 vFogColor = {0.0f, 0.0f, 0.0f, 0.0f};
+#endif
 
 	float3 vSkyLightDir;
 	float4 vSkyLightColor;
@@ -484,14 +552,14 @@ float4 skinning_deform(float4 vPosition, float4 vBlendWeights, float4 vBlendIndi
 
 #define DEFINE_TECHNIQUES(tech_name, vs_name, ps_name)	\
 				technique tech_name	\
-				{ pass P0 { VertexShader = compile vs_2_0 vs_name(PCF_NONE); \
-							PixelShader = compile ps_2_0 ps_name(PCF_NONE);} } \
+				{ pass P0 { VertexShader = compile VS_PROFILE vs_name(PCF_NONE); \
+							PixelShader = compile PS_PROFILE ps_name(PCF_NONE);} } \
 				technique tech_name##_SHDW	\
-				{ pass P0 { VertexShader = compile vs_2_0 vs_name(PCF_DEFAULT); \
-							PixelShader = compile ps_2_0 ps_name(PCF_DEFAULT);} } \
+				{ pass P0 { VertexShader = compile VS_PROFILE vs_name(PCF_DEFAULT); \
+							PixelShader = compile PS_PROFILE ps_name(PCF_DEFAULT);} } \
 				technique tech_name##_SHDWNVIDIA	\
-				{ pass P0 { VertexShader = compile vs_2_0 vs_name(PCF_NVIDIA); \
-							PixelShader = compile ps_2_a ps_name(PCF_NVIDIA);} } 
+				{ pass P0 { VertexShader = compile VS_PROFILE vs_name(PCF_NVIDIA); \
+							PixelShader = compile PS_PROFILE_EXT ps_name(PCF_NVIDIA);} } 
 
 #endif
 
@@ -528,9 +596,10 @@ VS_OUTPUT_FONT vs_font(float4 vPosition : POSITION, float4 vColor : COLOR, float
 	float4 vWorldPos = (float4)mul(matWorld,vPosition);
 	Out.Fog = get_fog_amount_new(d, vWorldPos.z);
 
+	CLAMP_COLOR_OUTPUT(Out.Color);
 	return Out;
 }
-VertexShader vs_font_compiled_2_0 = compile vs_2_0 vs_font();
+VertexShader vs_font_compiled_2_0 = compile VS_PROFILE vs_font();
 VS_OUTPUT_FONT vs_font_with_skin(float4 vPosition : POSITION, float4 vColor : COLOR, float2 tc : TEXCOORD0, float4 vBlendWeights : BLENDWEIGHT, float4 vBlendIndices : BLENDINDICES)
 {
 	VS_OUTPUT_FONT Out;
@@ -549,9 +618,10 @@ VS_OUTPUT_FONT vs_font_with_skin(float4 vPosition : POSITION, float4 vColor : CO
 	float4 vWorldPos = (float4)mul(matWorld,vPosition);
 	Out.Fog = get_fog_amount_new(d, vWorldPos.z);
 
+	CLAMP_COLOR_OUTPUT(Out.Color);
 	return Out;
 }
-VertexShader vs_font_skin_compiled_2_0 = compile vs_2_0 vs_font_with_skin();
+VertexShader vs_font_skin_compiled_2_0 = compile VS_PROFILE vs_font_with_skin();
 
 //---
 struct VS_OUTPUT_NOTEXTURE
@@ -572,20 +642,22 @@ VS_OUTPUT_NOTEXTURE vs_main_notexture(float4 vPosition : POSITION, float4 vColor
 	float4 vWorldPos = (float4)mul(matWorld,vPosition);
 	Out.Fog = get_fog_amount_new(d, vWorldPos.z);
 
+	CLAMP_COLOR_OUTPUT(Out.Color);
 	return Out;
 }
 PS_OUTPUT ps_main_notexture( VS_OUTPUT_NOTEXTURE In ) 
 { 
 	PS_OUTPUT Output;
 	Output.RGBColor = In.Color;
+	APPLY_FOG(Output.RGBColor.rgb, In.Fog);
 	return Output;
 }
 technique notexture
 {
 	pass P0
 	{
-		VertexShader = compile vs_2_0 vs_main_notexture();
-		PixelShader = compile ps_2_0 ps_main_notexture();
+		VertexShader = compile VS_PROFILE vs_main_notexture();
+		PixelShader = compile PS_PROFILE ps_main_notexture();
 	}
 }
 
@@ -612,8 +684,8 @@ technique clear_floating_point_buffer
 {
 	pass P0
 	{
-		VertexShader = compile vs_2_0 vs_clear_floating_point_buffer();
-		PixelShader = compile ps_2_0 ps_clear_floating_point_buffer();
+		VertexShader = compile VS_PROFILE vs_clear_floating_point_buffer();
+		PixelShader = compile PS_PROFILE ps_clear_floating_point_buffer();
 	}
 }
 
@@ -648,6 +720,7 @@ VS_OUTPUT_FONT_X vs_main_no_shadow(float4 vPosition : POSITION, float3 vNormal :
 
 	Out.Fog = get_fog_amount_new(d, vWorldPos.z);
 
+	CLAMP_COLOR_OUTPUT(Out.Color);
 	return Out;
 }
 PS_OUTPUT ps_main_no_shadow(VS_OUTPUT_FONT_X In) 
@@ -657,6 +730,7 @@ PS_OUTPUT ps_main_no_shadow(VS_OUTPUT_FONT_X In)
 	INPUT_TEX_GAMMA(tex_col.rgb);
 	Output.RGBColor =  In.Color * tex_col;
 	OUTPUT_GAMMA(Output.RGBColor.rgb);
+	APPLY_FOG(Output.RGBColor.rgb, In.Fog);
 	return Output;
 }
 PS_OUTPUT ps_simple_no_filtering(VS_OUTPUT_FONT_X In) 
@@ -666,6 +740,7 @@ PS_OUTPUT ps_simple_no_filtering(VS_OUTPUT_FONT_X In)
 	INPUT_TEX_GAMMA(tex_col.rgb);
 	Output.RGBColor =  In.Color * tex_col;
 	OUTPUT_GAMMA(Output.RGBColor.rgb);
+	APPLY_FOG(Output.RGBColor.rgb, In.Fog);
 	return Output;
 }
 PS_OUTPUT ps_no_shading(VS_OUTPUT_FONT In) 
@@ -676,6 +751,7 @@ PS_OUTPUT ps_no_shading(VS_OUTPUT_FONT In)
 	Output.RGBColor *= tex2D(MeshTextureSampler, In.Tex0);
 	
 //	Output.RGBColor = float4(1,0,0,1);
+	APPLY_FOG(Output.RGBColor.rgb, In.Fog);
 	return Output;
 }
 PS_OUTPUT ps_no_shading_no_alpha(VS_OUTPUT_FONT In) 
@@ -684,6 +760,7 @@ PS_OUTPUT ps_no_shading_no_alpha(VS_OUTPUT_FONT In)
 	Output.RGBColor =  In.Color;
 	Output.RGBColor *= tex2D(MeshTextureSamplerNoFilter, In.Tex0);
 	Output.RGBColor.a = 1.0f;
+	APPLY_FOG(Output.RGBColor.rgb, In.Fog);
 	return Output;
 }
 
@@ -691,8 +768,8 @@ technique diffuse_no_shadow
 {
 	pass P0
 	{
-		VertexShader = compile vs_2_0 vs_main_no_shadow();
-		PixelShader = compile ps_2_0 ps_main_no_shadow();
+		VertexShader = compile VS_PROFILE vs_main_no_shadow();
+		PixelShader = compile PS_PROFILE ps_main_no_shadow();
 	}
 }
 technique simple_shading //Uses gamma
@@ -700,7 +777,7 @@ technique simple_shading //Uses gamma
 	pass P0
 	{
 		VertexShader = vs_font_compiled_2_0;
-		PixelShader = compile ps_2_0 ps_main_no_shadow();
+		PixelShader = compile PS_PROFILE ps_main_no_shadow();
 	}
 }
 technique simple_shading_with_skin //Uses gamma
@@ -708,7 +785,7 @@ technique simple_shading_with_skin //Uses gamma
 	pass P0
 	{
 		VertexShader = vs_font_skin_compiled_2_0;
-		PixelShader = compile ps_2_0 ps_main_no_shadow();
+		PixelShader = compile PS_PROFILE ps_main_no_shadow();
 	}
 }
 technique simple_shading_no_filter //Uses gamma
@@ -716,7 +793,7 @@ technique simple_shading_no_filter //Uses gamma
 	pass P0
 	{
 		VertexShader = vs_font_compiled_2_0;
-		PixelShader = compile ps_2_0 ps_simple_no_filtering();
+		PixelShader = compile PS_PROFILE ps_simple_no_filtering();
 	}
 }
 technique simple_shading_no_filter_with_skin //Uses gamma
@@ -724,7 +801,7 @@ technique simple_shading_no_filter_with_skin //Uses gamma
 	pass P0
 	{
 		VertexShader = vs_font_skin_compiled_2_0;
-		PixelShader = compile ps_2_0 ps_simple_no_filtering();
+		PixelShader = compile PS_PROFILE ps_simple_no_filtering();
 	}
 }
 technique no_shading
@@ -732,7 +809,7 @@ technique no_shading
 	pass P0
 	{
 		VertexShader = vs_font_compiled_2_0;
-		PixelShader = compile ps_2_0 ps_no_shading();
+		PixelShader = compile PS_PROFILE ps_no_shading();
 	}
 }
 technique no_shading_no_alpha
@@ -740,7 +817,7 @@ technique no_shading_no_alpha
 	pass P0
 	{
 		VertexShader = vs_font_compiled_2_0;
-		PixelShader = compile ps_2_0 ps_no_shading_no_alpha();
+		PixelShader = compile PS_PROFILE ps_no_shading_no_alpha();
 	}
 }
 
@@ -753,6 +830,7 @@ PS_OUTPUT ps_font_uniform_color(VS_OUTPUT_FONT In)
 	PS_OUTPUT Output;
 	Output.RGBColor =  In.Color;
 	Output.RGBColor.a *= tex2D(FontTextureSampler, In.Tex0).a;
+	APPLY_FOG(Output.RGBColor.rgb, In.Fog);
 	return Output;
 }
 PS_OUTPUT ps_font_background(VS_OUTPUT_FONT In) 
@@ -762,6 +840,7 @@ PS_OUTPUT ps_font_background(VS_OUTPUT_FONT In)
 	Output.RGBColor.rgb = tex2D(FontTextureSampler, In.Tex0).rgb + In.Color.rgb;
 	//	Output.RGBColor.rgb += 1.0f - In.Color.a;
 	
+	APPLY_FOG(Output.RGBColor.rgb, In.Fog);
 	return Output;
 }
 PS_OUTPUT ps_font_outline(VS_OUTPUT_FONT In) 
@@ -775,6 +854,7 @@ PS_OUTPUT ps_font_outline(VS_OUTPUT_FONT In)
 	
 	Output.RGBColor	= saturate(Output.RGBColor);
 	
+	APPLY_FOG(Output.RGBColor.rgb, In.Fog);
 	return Output;
 }
 
@@ -783,7 +863,7 @@ technique font_uniform_color
 	pass P0
 	{
 		VertexShader = vs_font_compiled_2_0;
-		PixelShader = compile ps_2_0 ps_font_uniform_color();
+		PixelShader = compile PS_PROFILE ps_font_uniform_color();
 	}
 }
 technique font_background
@@ -791,7 +871,7 @@ technique font_background
 	pass P0
 	{
 		VertexShader = vs_font_compiled_2_0;
-		PixelShader = compile ps_2_0 ps_font_background();
+		PixelShader = compile PS_PROFILE ps_font_background();
 	}
 }
 technique font_outline
@@ -799,7 +879,7 @@ technique font_outline
 	pass P0
 	{
 		VertexShader = vs_font_compiled_2_0;
-		PixelShader = compile ps_2_0 ps_font_outline();
+		PixelShader = compile PS_PROFILE ps_font_outline();
 	}
 }
 
@@ -895,12 +975,12 @@ PS_OUTPUT ps_render_character_shadow(VS_OUTPUT_SHADOWMAP In)
 	return Output;
 }
 
-VertexShader vs_main_shadowmap_compiled = compile vs_2_0 vs_main_shadowmap();
-VertexShader vs_main_shadowmap_skin_compiled = compile vs_2_0 vs_main_shadowmap_skin();
+VertexShader vs_main_shadowmap_compiled = compile VS_PROFILE vs_main_shadowmap();
+VertexShader vs_main_shadowmap_skin_compiled = compile VS_PROFILE vs_main_shadowmap_skin();
 
-PixelShader ps_main_shadowmap_compiled = compile ps_2_0 ps_main_shadowmap();
-PixelShader ps_main_shadowmap_light_compiled = compile ps_2_0 ps_main_shadowmap_light();
-PixelShader ps_render_character_shadow_compiled = compile ps_2_0 ps_render_character_shadow();
+PixelShader ps_main_shadowmap_compiled = compile PS_PROFILE ps_main_shadowmap();
+PixelShader ps_main_shadowmap_light_compiled = compile PS_PROFILE ps_main_shadowmap_light();
+PixelShader ps_render_character_shadow_compiled = compile PS_PROFILE ps_render_character_shadow();
 
 
 technique renderdepth
@@ -915,7 +995,7 @@ technique renderdepth_biased
 {
 	pass P0
 	{
-		VertexShader = compile vs_2_0 vs_main_shadowmap_biased();
+		VertexShader = compile VS_PROFILE vs_main_shadowmap_biased();
 		PixelShader = ps_main_shadowmap_compiled;
 	}
 }
@@ -932,7 +1012,7 @@ technique renderdepth_light
 {
 	pass P0
 	{
-		VertexShader = compile vs_2_0 vs_main_shadowmap_light(false);
+		VertexShader = compile VS_PROFILE vs_main_shadowmap_light(false);
 		PixelShader = ps_main_shadowmap_light_compiled;
 	}
 }
@@ -940,7 +1020,7 @@ technique renderdepthwithskin_light
 {
 	pass P0
 	{
-		VertexShader = compile vs_2_0 vs_main_shadowmap_light(true);
+		VertexShader = compile VS_PROFILE vs_main_shadowmap_light(true);
 		PixelShader = ps_main_shadowmap_light_compiled;
 	}
 }
@@ -1029,6 +1109,7 @@ VS_OUTPUT_CHARACTER_SHADOW vs_character_shadow (uniform const int PcfMode, float
 	float d = length(P);
 	Out.Fog = get_fog_amount_new(d, vWorldPos.z);
 
+	CLAMP_COLOR_OUTPUT(Out.Color);
 	return Out;
 }
 PS_OUTPUT ps_character_shadow(uniform const int PcfMode, VS_OUTPUT_CHARACTER_SHADOW In)
@@ -1049,6 +1130,7 @@ PS_OUTPUT ps_character_shadow(uniform const int PcfMode, VS_OUTPUT_CHARACTER_SHA
 	//Output.RGBColor = float4(tex2D(CharacterShadowTextureSampler, In.Tex0).a, 0, 0, 1);
 
 	//!! Output.RGBColor.a *= 0.1f;
+	APPLY_FOG(Output.RGBColor.rgb, In.Fog);
 	return Output;
 }
 
@@ -1071,6 +1153,7 @@ PS_OUTPUT ps_character_shadow_new(uniform const int PcfMode, VS_OUTPUT_CHARACTER
 	}
 	Output.RGBColor.rgb = In.Color.rgb;
 	//Output.RGBColor = float4(tex2D(CharacterShadowTextureSampler, In.Tex0).a, 0, 0, 1);
+	APPLY_FOG(Output.RGBColor.rgb, In.Fog);
 	return Output;
 }
 
@@ -1302,46 +1385,47 @@ PS_OUTPUT ps_main_water( VS_OUTPUT_WATER In, uniform const bool use_high, unifor
 		Output.RGBColor.a = 1.0f;
 	}
 	
+	APPLY_FOG(Output.RGBColor.rgb, In.Fog);
 	return Output;
 }
 technique watermap
 {
 	pass P0
 	{
-		VertexShader = compile vs_2_0 vs_main_water();
-		PixelShader = compile ps_2_0 ps_main_water(false, true, false);
+		VertexShader = compile VS_PROFILE vs_main_water();
+		PixelShader = compile PS_PROFILE ps_main_water(false, true, false);
 	}
 }
 technique watermap_high
 {
 	pass P0
 	{
-		VertexShader = compile vs_2_0 vs_main_water();
-		PixelShader = compile PS_2_X ps_main_water(true, true, false);
+		VertexShader = compile VS_PROFILE vs_main_water();
+		PixelShader = compile PS_PROFILE_HIGH ps_main_water(true, true, false);
 	}
 }
 technique watermap_mud
 {
 	pass P0
 	{
-		VertexShader = compile vs_2_0 vs_main_water();
-		PixelShader = compile ps_2_0 ps_main_water(false, true, true);
+		VertexShader = compile VS_PROFILE vs_main_water();
+		PixelShader = compile PS_PROFILE ps_main_water(false, true, true);
 	}
 }
 technique watermap_mud_high
 {
 	pass P0
 	{
-		VertexShader = compile vs_2_0 vs_main_water();
-		PixelShader = compile PS_2_X ps_main_water(true, true, true);
+		VertexShader = compile VS_PROFILE vs_main_water();
+		PixelShader = compile PS_PROFILE_HIGH ps_main_water(true, true, true);
 	}
 }
 /*technique watermap_for_objects
 {
 	pass P0
 	{
-		VertexShader = compile vs_2_0 vs_main_water();
-		PixelShader = compile PS_2_X ps_main_water(true, false);
+		VertexShader = compile VS_PROFILE vs_main_water();
+		PixelShader = compile PS_PROFILE_HIGH ps_main_water(true, false);
 	}
 }*/
 
@@ -1355,6 +1439,7 @@ PS_OUTPUT ps_skybox_shading(VS_OUTPUT_FONT In)
 	Output.RGBColor =  In.Color;
 	Output.RGBColor *= tex2D(MeshTextureSampler, In.Tex0);
 	
+	APPLY_FOG(Output.RGBColor.rgb, In.Fog);
 	return Output;
 }
 
@@ -1395,6 +1480,7 @@ PS_OUTPUT ps_skybox_shading_new(uniform bool use_hdr, VS_OUTPUT_FONT In)
 		Output.RGBColor.rgb = saturate(Output.RGBColor.rgb);
 	}
 	
+	APPLY_FOG(Output.RGBColor.rgb, In.Fog);
 	return Output;
 }
 
@@ -1418,17 +1504,18 @@ VS_OUTPUT_FONT vs_skybox(float4 vPosition : POSITION, float4 vColor : COLOR, flo
 	
 	Out.Color.a = (vWorldPos.z < -10.0f) ? 0.0f : 1.0f;
 	
+	CLAMP_COLOR_OUTPUT(Out.Color);
 	return Out;
 }
 
-VertexShader vs_skybox_compiled = compile vs_2_0 vs_skybox();
+VertexShader vs_skybox_compiled = compile VS_PROFILE vs_skybox();
 
 technique skybox
 {
 	pass P0
 	{
 		VertexShader = vs_skybox_compiled;
-		PixelShader = compile ps_2_0 ps_skybox_shading();
+		PixelShader = compile PS_PROFILE ps_skybox_shading();
 	}
 }
 
@@ -1437,7 +1524,7 @@ technique skybox_new
 	pass P0
 	{
 		VertexShader = vs_skybox_compiled;
-		PixelShader = compile ps_2_0 ps_skybox_shading_new(false);
+		PixelShader = compile PS_PROFILE ps_skybox_shading_new(false);
 	}
 }
 
@@ -1446,7 +1533,7 @@ technique skybox_new_HDR
 	pass P0
 	{
 		VertexShader = vs_skybox_compiled;
-		PixelShader = compile ps_2_0 ps_skybox_shading_new(true);
+		PixelShader = compile PS_PROFILE ps_skybox_shading_new(true);
 	}
 }
 #endif
@@ -1516,6 +1603,7 @@ VS_OUTPUT vs_main(uniform const int PcfMode, uniform const bool UseSecondLight, 
 	float d = length(P);
 
 	Out.Fog = get_fog_amount_new(d, vWorldPos.z);
+	CLAMP_COLOR_OUTPUT(Out.Color);
 	return Out;
 }
 
@@ -1577,6 +1665,7 @@ VS_OUTPUT vs_main_Instanced(uniform const int PcfMode, uniform const bool UseSec
 	float d = length(P.xyz);
 
 	Out.Fog = get_fog_amount_new(d, vWorldPos.z);
+	CLAMP_COLOR_OUTPUT(Out.Color);
 	return Out;
 }
 
@@ -1598,20 +1687,21 @@ PS_OUTPUT ps_main(VS_OUTPUT In, uniform const int PcfMode)
 	// gamma correct
 	OUTPUT_GAMMA(Output.RGBColor.rgb);
 	
+	APPLY_FOG(Output.RGBColor.rgb, In.Fog);
 	return Output;
 }
 
-VertexShader vs_main_compiled_PCF_NONE_true = compile vs_2_0 vs_main(PCF_NONE, true);
-VertexShader vs_main_compiled_PCF_DEFAULT_true = compile vs_2_0 vs_main(PCF_DEFAULT, true);
-VertexShader vs_main_compiled_PCF_NVIDIA_true = compile vs_2_a vs_main(PCF_NVIDIA, true);
+VertexShader vs_main_compiled_PCF_NONE_true = compile VS_PROFILE vs_main(PCF_NONE, true);
+VertexShader vs_main_compiled_PCF_DEFAULT_true = compile VS_PROFILE vs_main(PCF_DEFAULT, true);
+VertexShader vs_main_compiled_PCF_NVIDIA_true = compile VS_PROFILE_EXT vs_main(PCF_NVIDIA, true);
 
-VertexShader vs_main_compiled_PCF_NONE_false = compile vs_2_0 vs_main(PCF_NONE, false);
-VertexShader vs_main_compiled_PCF_DEFAULT_false = compile vs_2_0 vs_main(PCF_DEFAULT, false);
-VertexShader vs_main_compiled_PCF_NVIDIA_false = compile vs_2_a vs_main(PCF_NVIDIA, false);
+VertexShader vs_main_compiled_PCF_NONE_false = compile VS_PROFILE vs_main(PCF_NONE, false);
+VertexShader vs_main_compiled_PCF_DEFAULT_false = compile VS_PROFILE vs_main(PCF_DEFAULT, false);
+VertexShader vs_main_compiled_PCF_NVIDIA_false = compile VS_PROFILE_EXT vs_main(PCF_NVIDIA, false);
 
-PixelShader ps_main_compiled_PCF_NONE = compile ps_2_0 ps_main(PCF_NONE);
-PixelShader ps_main_compiled_PCF_DEFAULT = compile ps_2_0 ps_main(PCF_DEFAULT);
-PixelShader ps_main_compiled_PCF_NVIDIA = compile ps_2_a ps_main(PCF_NVIDIA);
+PixelShader ps_main_compiled_PCF_NONE = compile PS_PROFILE ps_main(PCF_NONE);
+PixelShader ps_main_compiled_PCF_DEFAULT = compile PS_PROFILE ps_main(PCF_DEFAULT);
+PixelShader ps_main_compiled_PCF_NVIDIA = compile PS_PROFILE_EXT ps_main(PCF_NVIDIA);
 
 
 technique diffuse
@@ -1671,7 +1761,7 @@ technique diffuse_dynamic_Instanced
 {
 	pass P0
 	{
-		VertexShader = compile vs_2_0 vs_main_Instanced(PCF_NONE, false);
+		VertexShader = compile VS_PROFILE vs_main_Instanced(PCF_NONE, false);
 		PixelShader = ps_main_compiled_PCF_NONE;
 	}
 }
@@ -1680,7 +1770,7 @@ technique diffuse_dynamic_Instanced_SHDW
 {
 	pass P0
 	{
-		VertexShader = compile vs_2_0 vs_main_Instanced(PCF_DEFAULT, false);
+		VertexShader = compile VS_PROFILE vs_main_Instanced(PCF_DEFAULT, false);
 		PixelShader = ps_main_compiled_PCF_DEFAULT;
 	}
 }
@@ -1689,7 +1779,7 @@ technique diffuse_dynamic_Instanced_SHDWNVIDIA
 {
 	pass P0
 	{
-		VertexShader = compile vs_2_0 vs_main_Instanced(PCF_NVIDIA, false);
+		VertexShader = compile VS_PROFILE vs_main_Instanced(PCF_NVIDIA, false);
 		PixelShader = ps_main_compiled_PCF_NVIDIA;
 	}
 }
@@ -1786,6 +1876,7 @@ VS_OUTPUT_BUMP vs_main_bump (uniform const int PcfMode, float4 vPosition : POSIT
 	float d = length(P);
 	Out.Fog = get_fog_amount_new(d, vWorldPos.z);
 
+	CLAMP_COLOR_OUTPUT(Out.VertexColor);
 	return Out;
 }
 PS_OUTPUT ps_main_bump( VS_OUTPUT_BUMP In, uniform const int PcfMode )
@@ -1845,6 +1936,7 @@ PS_OUTPUT ps_main_bump( VS_OUTPUT_BUMP In, uniform const int PcfMode )
 	//	Output.RGBColor = saturate(Output.RGBColor);
 	OUTPUT_GAMMA(Output.RGBColor.rgb);
 
+	APPLY_FOG(Output.RGBColor.rgb, In.Fog);
 	return Output;
 }
 PS_OUTPUT ps_main_bump_simple( VS_OUTPUT_BUMP In, uniform const int PcfMode )
@@ -1903,6 +1995,7 @@ PS_OUTPUT ps_main_bump_simple( VS_OUTPUT_BUMP In, uniform const int PcfMode )
 	Output.RGBColor.rgb = OUTPUT_GAMMA(Output.RGBColor.rgb);
 
 
+	APPLY_FOG(Output.RGBColor.rgb, In.Fog);
 	return Output;
 }
 PS_OUTPUT ps_main_bump_simple_multitex( VS_OUTPUT_BUMP In, uniform const int PcfMode )
@@ -1956,12 +2049,13 @@ PS_OUTPUT ps_main_bump_simple_multitex( VS_OUTPUT_BUMP In, uniform const int Pcf
 	OUTPUT_GAMMA(Output.RGBColor.rgb);
 	
 	
+	APPLY_FOG(Output.RGBColor.rgb, In.Fog);
 	return Output;
 }
 
-VertexShader vs_main_bump_compiled_PCF_NONE = compile vs_2_0 vs_main_bump(PCF_NONE);
-VertexShader vs_main_bump_compiled_PCF_DEFAULT = compile vs_2_0 vs_main_bump(PCF_DEFAULT);
-VertexShader vs_main_bump_compiled_PCF_NVIDIA = compile vs_2_a vs_main_bump(PCF_NVIDIA);
+VertexShader vs_main_bump_compiled_PCF_NONE = compile VS_PROFILE vs_main_bump(PCF_NONE);
+VertexShader vs_main_bump_compiled_PCF_DEFAULT = compile VS_PROFILE vs_main_bump(PCF_DEFAULT);
+VertexShader vs_main_bump_compiled_PCF_NVIDIA = compile VS_PROFILE_EXT vs_main_bump(PCF_NVIDIA);
 
 
 technique bumpmap
@@ -1969,7 +2063,7 @@ technique bumpmap
 	pass P0
 	{
 		VertexShader = vs_main_bump_compiled_PCF_NONE;
-		PixelShader = compile ps_2_0 ps_main_bump(PCF_NONE);
+		PixelShader = compile PS_PROFILE ps_main_bump(PCF_NONE);
 	}
 }
 technique bumpmap_SHDW
@@ -1977,7 +2071,7 @@ technique bumpmap_SHDW
 	pass P0
 	{
 		VertexShader = vs_main_bump_compiled_PCF_DEFAULT;
-		PixelShader = compile ps_2_0 ps_main_bump(PCF_DEFAULT);
+		PixelShader = compile PS_PROFILE ps_main_bump(PCF_DEFAULT);
 	}
 }
 technique bumpmap_SHDWNVIDIA
@@ -1985,7 +2079,7 @@ technique bumpmap_SHDWNVIDIA
 	pass P0
 	{
 		VertexShader = vs_main_bump_compiled_PCF_NVIDIA;
-		PixelShader = compile ps_2_a ps_main_bump(PCF_NVIDIA);
+		PixelShader = compile PS_PROFILE_EXT ps_main_bump(PCF_NVIDIA);
 	}
 }
 
@@ -1997,7 +2091,7 @@ technique dot3
 	pass P0
 	{
 		VertexShader = vs_main_bump_compiled_PCF_NONE;
-		PixelShader = compile ps_2_0 ps_main_bump_simple(PCF_NONE);
+		PixelShader = compile PS_PROFILE ps_main_bump_simple(PCF_NONE);
 	}
 }
 technique dot3_SHDW
@@ -2005,7 +2099,7 @@ technique dot3_SHDW
 	pass P0
 	{
 		VertexShader = vs_main_bump_compiled_PCF_DEFAULT;
-		PixelShader = compile ps_2_0 ps_main_bump_simple(PCF_DEFAULT);
+		PixelShader = compile PS_PROFILE ps_main_bump_simple(PCF_DEFAULT);
 	}
 }
 technique dot3_SHDWNVIDIA
@@ -2013,7 +2107,7 @@ technique dot3_SHDWNVIDIA
 	pass P0
 	{
 		VertexShader = vs_main_bump_compiled_PCF_NVIDIA;
-		PixelShader = compile ps_2_a ps_main_bump_simple(PCF_NVIDIA);
+		PixelShader = compile PS_PROFILE_EXT ps_main_bump_simple(PCF_NVIDIA);
 	}
 }
 DEFINE_LIGHTING_TECHNIQUE(dot3, 0, 1, 0, 0, 0)
@@ -2023,7 +2117,7 @@ technique dot3_multitex
 	pass P0
 	{
 		VertexShader = vs_main_bump_compiled_PCF_NONE;
-		PixelShader = compile ps_2_0 ps_main_bump_simple_multitex(PCF_NONE);
+		PixelShader = compile PS_PROFILE ps_main_bump_simple_multitex(PCF_NONE);
 	}
 }
 technique dot3_multitex_SHDW
@@ -2031,7 +2125,7 @@ technique dot3_multitex_SHDW
 	pass P0
 	{
 		VertexShader = vs_main_bump_compiled_PCF_DEFAULT;
-		PixelShader = compile ps_2_0 ps_main_bump_simple_multitex(PCF_DEFAULT);
+		PixelShader = compile PS_PROFILE ps_main_bump_simple_multitex(PCF_DEFAULT);
 	}
 }
 technique dot3_multitex_SHDWNVIDIA
@@ -2039,7 +2133,7 @@ technique dot3_multitex_SHDWNVIDIA
 	pass P0
 	{
 		VertexShader = vs_main_bump_compiled_PCF_NVIDIA;
-		PixelShader = compile ps_2_a ps_main_bump_simple_multitex(PCF_NVIDIA);
+		PixelShader = compile PS_PROFILE_EXT ps_main_bump_simple_multitex(PCF_NVIDIA);
 	}
 }
 DEFINE_LIGHTING_TECHNIQUE(dot3_multitex, 0, 1, 0, 0, 0)
@@ -2148,6 +2242,7 @@ VS_OUTPUT_ENVMAP_SPECULAR vs_envmap_specular(uniform const int PcfMode, float4 v
 	float d = length(P);
 	Out.Fog = get_fog_amount_new(d, vWorldPos.z);
 
+	CLAMP_COLOR_OUTPUT(Out.Color);
 	return Out;
 }
 
@@ -2252,6 +2347,7 @@ VS_OUTPUT_ENVMAP_SPECULAR vs_envmap_specular_Instanced(uniform const int PcfMode
 	float d = length(P);
 	Out.Fog = get_fog_amount_new(d, vWorldPos.z);
 
+	CLAMP_COLOR_OUTPUT(Out.Color);
 	return Out;
 }
 
@@ -2309,6 +2405,7 @@ PS_OUTPUT ps_envmap_specular(VS_OUTPUT_ENVMAP_SPECULAR In, uniform const int Pcf
 	if(bUseMotionBlur)
 		Output.RGBColor.a = In.SunLight.a;
 		
+	APPLY_FOG(Output.RGBColor.rgb, In.Fog);
 	return Output;
 }
 
@@ -2368,6 +2465,7 @@ PS_OUTPUT ps_envmap_specular_singlespec(VS_OUTPUT_ENVMAP_SPECULAR In, uniform co
 		Output.RGBColor.a = In.SunLight.a;
 	*/
 	
+	APPLY_FOG(Output.RGBColor.rgb, In.Fog);
 	return Output;
 }
 
@@ -2422,6 +2520,7 @@ VS_OUTPUT_BUMP_DYNAMIC vs_main_bump_interior (float4 vPosition : POSITION, float
    float3 P = mul(matWorldView, vPosition); //position in view space
    float d = length(P);
 	Out.Fog = get_fog_amount_new(d, vWorldPos.z);
+   CLAMP_COLOR_OUTPUT(Out.VertexColor);
    return Out;
 }
 PS_OUTPUT ps_main_bump_interior( VS_OUTPUT_BUMP_DYNAMIC In)
@@ -2469,6 +2568,7 @@ PS_OUTPUT ps_main_bump_interior( VS_OUTPUT_BUMP_DYNAMIC In)
     Output.RGBColor.rgb = saturate(OUTPUT_GAMMA(Output.RGBColor.rgb));
     Output.RGBColor.a = In.VertexColor.a;
 
+	APPLY_FOG(Output.RGBColor.rgb, In.Fog);
 	return Output;
 }
 
@@ -2476,8 +2576,8 @@ technique bumpmap_interior
 {
 	pass P0
 	{
-		VertexShader = compile vs_2_0 vs_main_bump_interior();
-		PixelShader = compile ps_2_0 ps_main_bump_interior();
+		VertexShader = compile VS_PROFILE vs_main_bump_interior();
+		PixelShader = compile PS_PROFILE ps_main_bump_interior();
 	}
 }
 
@@ -2530,6 +2630,7 @@ VS_OUTPUT_BUMP_DYNAMIC_NEW vs_main_bump_interior_new (float4 vPosition : POSITIO
 	float3 P = mul(matWorldView, vPosition); //position in view space
 	float d = length(P);
 	Out.Fog = get_fog_amount_new(d, vWorldPos.z);
+	CLAMP_COLOR_OUTPUT(Out.VertexColor);
 	return Out;
 }
 
@@ -2604,6 +2705,7 @@ PS_OUTPUT ps_main_bump_interior_new( VS_OUTPUT_BUMP_DYNAMIC_NEW In, uniform cons
 	Output.RGBColor = saturate(Output.RGBColor);
 	Output.RGBColor.a = In.VertexColor.a;
 	
+	APPLY_FOG(Output.RGBColor.rgb, In.Fog);
 	return Output;
 }
 
@@ -2611,8 +2713,8 @@ technique bumpmap_interior_new
 {
 	pass P0
 	{
-		VertexShader = compile vs_2_0 vs_main_bump_interior_new();
-		PixelShader = compile ps_2_0 ps_main_bump_interior_new(false);
+		VertexShader = compile VS_PROFILE vs_main_bump_interior_new();
+		PixelShader = compile PS_PROFILE ps_main_bump_interior_new(false);
 	}
 }
 
@@ -2620,8 +2722,8 @@ technique bumpmap_interior_new_specmap
 {
 	pass P0
 	{
-		VertexShader = compile vs_2_0 vs_main_bump_interior_new();
-		PixelShader = compile ps_2_0 ps_main_bump_interior_new(true);
+		VertexShader = compile VS_PROFILE vs_main_bump_interior_new();
+		PixelShader = compile PS_PROFILE ps_main_bump_interior_new(true);
 	}
 }
 
@@ -2813,6 +2915,10 @@ VS_OUTPUT_STANDART vs_main_standart (uniform const int PcfMode, uniform const bo
 	float d = length(P);
 	Out.Fog = get_fog_amount_new(d, vWorldPos.z);
 		
+	CLAMP_COLOR_OUTPUT(Out.VertexColor);
+	#ifdef INCLUDE_VERTEX_LIGHTING
+	CLAMP_COLOR_OUTPUT(Out.VertexLighting);
+	#endif
 	return Out;
 }
 
@@ -2961,6 +3067,10 @@ VS_OUTPUT_STANDART vs_main_standart_Instanced (uniform const int PcfMode, unifor
 	float d = length(P);
 	Out.Fog = get_fog_amount_new(d, vWorldPos.z);
 	
+	CLAMP_COLOR_OUTPUT(Out.VertexColor);
+	#ifdef INCLUDE_VERTEX_LIGHTING
+	CLAMP_COLOR_OUTPUT(Out.VertexLighting);
+	#endif
 	return Out;
 }
 
@@ -3115,6 +3225,7 @@ PS_OUTPUT ps_main_standart ( VS_OUTPUT_STANDART In, uniform const int PcfMode,
 		Output.RGBColor.a *= tex_col.a;
 	}
 
+	APPLY_FOG(Output.RGBColor.rgb, In.Fog);
 	return Output;
 }
 
@@ -3184,124 +3295,125 @@ PS_OUTPUT ps_main_standart_old_good( VS_OUTPUT_STANDART In, uniform const int Pc
 	OUTPUT_GAMMA(Output.RGBColor.rgb);	
 	Output.RGBColor.a = In.VertexColor.a * tex_col.a;
 
+	APPLY_FOG(Output.RGBColor.rgb, In.Fog);
 	return Output;
 }
 
 #ifdef USE_PRECOMPILED_SHADER_LISTS
 																		//use_bumpmap, use_skinning, 
-VertexShader standart_vs_noshadow[] = { compile vs_2_0 vs_main_standart(PCF_NONE, 0,0), 
-										compile vs_2_0 vs_main_standart(PCF_NONE, 0,1), 
-										compile vs_2_0 vs_main_standart(PCF_NONE, 1,0), 
-										compile vs_2_0 vs_main_standart(PCF_NONE, 1,1)};
+VertexShader standart_vs_noshadow[] = { compile VS_PROFILE vs_main_standart(PCF_NONE, 0,0), 
+										compile VS_PROFILE vs_main_standart(PCF_NONE, 0,1), 
+										compile VS_PROFILE vs_main_standart(PCF_NONE, 1,0), 
+										compile VS_PROFILE vs_main_standart(PCF_NONE, 1,1)};
 										
-VertexShader standart_vs_default[] = { 	compile vs_2_0 vs_main_standart(PCF_DEFAULT, 0,0), 
-										compile vs_2_0 vs_main_standart(PCF_DEFAULT, 0,1), 
-										compile vs_2_0 vs_main_standart(PCF_DEFAULT, 1,0), 
-										compile vs_2_0 vs_main_standart(PCF_DEFAULT, 1,1)};
+VertexShader standart_vs_default[] = { 	compile VS_PROFILE vs_main_standart(PCF_DEFAULT, 0,0), 
+										compile VS_PROFILE vs_main_standart(PCF_DEFAULT, 0,1), 
+										compile VS_PROFILE vs_main_standart(PCF_DEFAULT, 1,0), 
+										compile VS_PROFILE vs_main_standart(PCF_DEFAULT, 1,1)};
 										                            
-VertexShader standart_vs_nvidia[] = { 	compile vs_2_0 vs_main_standart(PCF_NVIDIA, 0,0), 	//ps_main_standart compiled versions?!
-										compile vs_2_0 vs_main_standart(PCF_NVIDIA, 0,1), 
-										compile vs_2_0 vs_main_standart(PCF_NVIDIA, 1,0), 
-										compile vs_2_0 vs_main_standart(PCF_NVIDIA, 1,1)};
+VertexShader standart_vs_nvidia[] = { 	compile VS_PROFILE vs_main_standart(PCF_NVIDIA, 0,0), 	//ps_main_standart compiled versions?!
+										compile VS_PROFILE vs_main_standart(PCF_NVIDIA, 0,1), 
+										compile VS_PROFILE vs_main_standart(PCF_NVIDIA, 1,0), 
+										compile VS_PROFILE vs_main_standart(PCF_NVIDIA, 1,1)};
 										
 #define DEFINE_STANDART_TECHNIQUE(tech_name, use_bumpmap, use_skinning, use_specularfactor, use_specularmap, use_aniso, terraincolor)	\
 				technique tech_name	\
 				{ pass P0 { VertexShader = standart_vs_noshadow[(2*use_bumpmap) + use_skinning]; \
-							PixelShader = compile ps_2_0 ps_main_standart(PCF_NONE, use_bumpmap, use_specularfactor, use_specularmap, false, use_aniso, terraincolor);} } \
+							PixelShader = compile PS_PROFILE ps_main_standart(PCF_NONE, use_bumpmap, use_specularfactor, use_specularmap, false, use_aniso, terraincolor);} } \
 				technique tech_name##_SHDW	\
 				{ pass P0 { VertexShader = standart_vs_default[(2*use_bumpmap) + use_skinning]; \
-							PixelShader = compile ps_2_0 ps_main_standart(PCF_DEFAULT, use_bumpmap, use_specularfactor, use_specularmap, false, use_aniso, terraincolor);} } \
+							PixelShader = compile PS_PROFILE ps_main_standart(PCF_DEFAULT, use_bumpmap, use_specularfactor, use_specularmap, false, use_aniso, terraincolor);} } \
 				technique tech_name##_SHDWNVIDIA	\
 				{ pass P0 { VertexShader = standart_vs_nvidia[(2*use_bumpmap) + use_skinning]; \
-							PixelShader = compile ps_2_a ps_main_standart(PCF_NVIDIA, use_bumpmap, use_specularfactor, use_specularmap, true, use_aniso, terraincolor);} }  \
+							PixelShader = compile PS_PROFILE_EXT ps_main_standart(PCF_NVIDIA, use_bumpmap, use_specularfactor, use_specularmap, true, use_aniso, terraincolor);} }  \
 				DEFINE_LIGHTING_TECHNIQUE(tech_name, 0, use_bumpmap, use_skinning, use_specularfactor, use_specularmap)
 
 							
 #define DEFINE_STANDART_TECHNIQUE_HIGH(tech_name, use_bumpmap, use_skinning, use_specularfactor, use_specularmap, use_aniso, terraincolor)	\
 				technique tech_name	\
-				{ pass P0 { VertexShader = compile vs_2_0 vs_main_standart(PCF_NONE, use_bumpmap, use_skinning); \
-							PixelShader = compile PS_2_X ps_main_standart(PCF_NONE, use_bumpmap, use_specularfactor, use_specularmap, true, use_aniso, terraincolor);} } \
+				{ pass P0 { VertexShader = compile VS_PROFILE vs_main_standart(PCF_NONE, use_bumpmap, use_skinning); \
+							PixelShader = compile PS_PROFILE_HIGH ps_main_standart(PCF_NONE, use_bumpmap, use_specularfactor, use_specularmap, true, use_aniso, terraincolor);} } \
 				technique tech_name##_SHDW	\
-				{ pass P0 { VertexShader = compile vs_2_0 vs_main_standart(PCF_DEFAULT, use_bumpmap, use_skinning); \
-							PixelShader = compile PS_2_X ps_main_standart(PCF_DEFAULT, use_bumpmap, use_specularfactor, use_specularmap, true, use_aniso, terraincolor);} } \
+				{ pass P0 { VertexShader = compile VS_PROFILE vs_main_standart(PCF_DEFAULT, use_bumpmap, use_skinning); \
+							PixelShader = compile PS_PROFILE_HIGH ps_main_standart(PCF_DEFAULT, use_bumpmap, use_specularfactor, use_specularmap, true, use_aniso, terraincolor);} } \
 				technique tech_name##_SHDWNVIDIA	\
-				{ pass P0 { VertexShader = compile vs_2_0 vs_main_standart(PCF_NVIDIA, use_bumpmap, use_skinning); \
-							PixelShader = compile ps_2_a ps_main_standart(PCF_NVIDIA, use_bumpmap, use_specularfactor, use_specularmap, true, use_aniso, terraincolor);} } \
+				{ pass P0 { VertexShader = compile VS_PROFILE vs_main_standart(PCF_NVIDIA, use_bumpmap, use_skinning); \
+							PixelShader = compile PS_PROFILE_EXT ps_main_standart(PCF_NVIDIA, use_bumpmap, use_specularfactor, use_specularmap, true, use_aniso, terraincolor);} } \
 				DEFINE_LIGHTING_TECHNIQUE(tech_name, 0, use_bumpmap, use_skinning, use_specularfactor, use_specularmap)
 				
 #define DEFINE_STANDART_TECHNIQUE_INSTANCED(tech_name, use_bumpmap, use_skinning, use_specularfactor, use_specularmap, use_aniso, terraincolor)	\
 				technique tech_name	\
-				{ pass P0 { VertexShader = compile vs_2_0 vs_main_standart_Instanced(PCF_NONE, use_bumpmap, false); \
-							PixelShader = compile PS_2_X ps_main_standart(PCF_NONE, use_bumpmap, use_specularfactor, use_specularmap, true, use_aniso, terraincolor);} } \
+				{ pass P0 { VertexShader = compile VS_PROFILE vs_main_standart_Instanced(PCF_NONE, use_bumpmap, false); \
+							PixelShader = compile PS_PROFILE_HIGH ps_main_standart(PCF_NONE, use_bumpmap, use_specularfactor, use_specularmap, true, use_aniso, terraincolor);} } \
 				technique tech_name##_SHDW	\
-				{ pass P0 { VertexShader = compile vs_2_0 vs_main_standart_Instanced(PCF_DEFAULT, use_bumpmap, false); \
-							PixelShader = compile PS_2_X ps_main_standart(PCF_DEFAULT, use_bumpmap, use_specularfactor, use_specularmap, true, use_aniso, terraincolor);} } \
+				{ pass P0 { VertexShader = compile VS_PROFILE vs_main_standart_Instanced(PCF_DEFAULT, use_bumpmap, false); \
+							PixelShader = compile PS_PROFILE_HIGH ps_main_standart(PCF_DEFAULT, use_bumpmap, use_specularfactor, use_specularmap, true, use_aniso, terraincolor);} } \
 				technique tech_name##_SHDWNVIDIA	\
-				{ pass P0 { VertexShader = compile vs_2_0 vs_main_standart_Instanced(PCF_NVIDIA, use_bumpmap, false); \
-							PixelShader = compile ps_2_a ps_main_standart(PCF_NVIDIA, use_bumpmap, use_specularfactor, use_specularmap, true, use_aniso, terraincolor);} } //lighting?
+				{ pass P0 { VertexShader = compile VS_PROFILE vs_main_standart_Instanced(PCF_NVIDIA, use_bumpmap, false); \
+							PixelShader = compile PS_PROFILE_EXT ps_main_standart(PCF_NVIDIA, use_bumpmap, use_specularfactor, use_specularmap, true, use_aniso, terraincolor);} } //lighting?
 							
 							
 #define DEFINE_STANDART_TECHNIQUE_HIGH_INSTANCED(tech_name, use_bumpmap, use_skinning, use_specularfactor, use_specularmap, use_aniso)	\
 				technique tech_name	\
-				{ pass P0 { VertexShader = compile vs_2_0 vs_main_standart_Instanced(PCF_NONE, use_bumpmap, use_skinning); \
-							PixelShader = compile PS_2_X ps_main_standart(PCF_NONE, use_bumpmap, use_specularfactor, use_specularmap, true, use_aniso);} } \
+				{ pass P0 { VertexShader = compile VS_PROFILE vs_main_standart_Instanced(PCF_NONE, use_bumpmap, use_skinning); \
+							PixelShader = compile PS_PROFILE_HIGH ps_main_standart(PCF_NONE, use_bumpmap, use_specularfactor, use_specularmap, true, use_aniso);} } \
 				technique tech_name##_SHDW	\
-				{ pass P0 { VertexShader = compile vs_2_0 vs_main_standart_Instanced(PCF_DEFAULT, use_bumpmap, use_skinning); \
-							PixelShader = compile PS_2_X ps_main_standart(PCF_DEFAULT, use_bumpmap, use_specularfactor, use_specularmap, true, use_aniso);} } \
+				{ pass P0 { VertexShader = compile VS_PROFILE vs_main_standart_Instanced(PCF_DEFAULT, use_bumpmap, use_skinning); \
+							PixelShader = compile PS_PROFILE_HIGH ps_main_standart(PCF_DEFAULT, use_bumpmap, use_specularfactor, use_specularmap, true, use_aniso);} } \
 				technique tech_name##_SHDWNVIDIA	\
-				{ pass P0 { VertexShader = compile vs_2_0 vs_main_standart_Instanced(PCF_NVIDIA, use_bumpmap, use_skinning); \
-							PixelShader = compile ps_2_a ps_main_standart(PCF_NVIDIA, use_bumpmap, use_specularfactor, use_specularmap, true, use_aniso);} } 
+				{ pass P0 { VertexShader = compile VS_PROFILE vs_main_standart_Instanced(PCF_NVIDIA, use_bumpmap, use_skinning); \
+							PixelShader = compile PS_PROFILE_EXT ps_main_standart(PCF_NVIDIA, use_bumpmap, use_specularfactor, use_specularmap, true, use_aniso);} } 
 							
 #else 
 
 #define DEFINE_STANDART_TECHNIQUE(tech_name, use_bumpmap, use_skinning, use_specularfactor, use_specularmap, use_aniso)	\
 				technique tech_name	\
-				{ pass P0 { VertexShader = compile vs_2_0 vs_main_standart(PCF_NONE, use_bumpmap, use_skinning); \
-							PixelShader = compile ps_2_0 ps_main_standart(PCF_NONE, use_bumpmap, use_specularfactor, use_specularmap, false, use_aniso);} } \
+				{ pass P0 { VertexShader = compile VS_PROFILE vs_main_standart(PCF_NONE, use_bumpmap, use_skinning); \
+							PixelShader = compile PS_PROFILE ps_main_standart(PCF_NONE, use_bumpmap, use_specularfactor, use_specularmap, false, use_aniso);} } \
 				technique tech_name##_SHDW	\
-				{ pass P0 { VertexShader = compile vs_2_0 vs_main_standart(PCF_DEFAULT, use_bumpmap, use_skinning); \
-							PixelShader = compile ps_2_0 ps_main_standart(PCF_DEFAULT, use_bumpmap, use_specularfactor, use_specularmap, false, use_aniso);} } \
+				{ pass P0 { VertexShader = compile VS_PROFILE vs_main_standart(PCF_DEFAULT, use_bumpmap, use_skinning); \
+							PixelShader = compile PS_PROFILE ps_main_standart(PCF_DEFAULT, use_bumpmap, use_specularfactor, use_specularmap, false, use_aniso);} } \
 				technique tech_name##_SHDWNVIDIA	\
-				{ pass P0 { VertexShader = compile vs_2_0 vs_main_standart(PCF_NVIDIA, use_bumpmap, use_skinning); \
-							PixelShader = compile ps_2_a ps_main_standart(PCF_NVIDIA, use_bumpmap, use_specularfactor, use_specularmap, true, use_aniso);} }  \
+				{ pass P0 { VertexShader = compile VS_PROFILE vs_main_standart(PCF_NVIDIA, use_bumpmap, use_skinning); \
+							PixelShader = compile PS_PROFILE_EXT ps_main_standart(PCF_NVIDIA, use_bumpmap, use_specularfactor, use_specularmap, true, use_aniso);} }  \
 				DEFINE_LIGHTING_TECHNIQUE(tech_name, 0, use_bumpmap, use_skinning, use_specularfactor, use_specularmap)
 
 							
 
 #define DEFINE_STANDART_TECHNIQUE_HIGH(tech_name, use_bumpmap, use_skinning, use_specularfactor, use_specularmap, use_aniso)	\
 				technique tech_name	\
-				{ pass P0 { VertexShader = compile vs_2_0 vs_main_standart(PCF_NONE, use_bumpmap, use_skinning); \
-							PixelShader = compile PS_2_X ps_main_standart(PCF_NONE, use_bumpmap, use_specularfactor, use_specularmap, true, use_aniso);} } \
+				{ pass P0 { VertexShader = compile VS_PROFILE vs_main_standart(PCF_NONE, use_bumpmap, use_skinning); \
+							PixelShader = compile PS_PROFILE_HIGH ps_main_standart(PCF_NONE, use_bumpmap, use_specularfactor, use_specularmap, true, use_aniso);} } \
 				technique tech_name##_SHDW	\
-				{ pass P0 { VertexShader = compile vs_2_0 vs_main_standart(PCF_DEFAULT, use_bumpmap, use_skinning); \
-							PixelShader = compile PS_2_X ps_main_standart(PCF_DEFAULT, use_bumpmap, use_specularfactor, use_specularmap, true, use_aniso);} } \
+				{ pass P0 { VertexShader = compile VS_PROFILE vs_main_standart(PCF_DEFAULT, use_bumpmap, use_skinning); \
+							PixelShader = compile PS_PROFILE_HIGH ps_main_standart(PCF_DEFAULT, use_bumpmap, use_specularfactor, use_specularmap, true, use_aniso);} } \
 				technique tech_name##_SHDWNVIDIA	\
-				{ pass P0 { VertexShader = compile vs_2_0 vs_main_standart(PCF_NVIDIA, use_bumpmap, use_skinning); \
-							PixelShader = compile ps_2_a ps_main_standart(PCF_NVIDIA, use_bumpmap, use_specularfactor, use_specularmap, true, use_aniso);} } \
+				{ pass P0 { VertexShader = compile VS_PROFILE vs_main_standart(PCF_NVIDIA, use_bumpmap, use_skinning); \
+							PixelShader = compile PS_PROFILE_EXT ps_main_standart(PCF_NVIDIA, use_bumpmap, use_specularfactor, use_specularmap, true, use_aniso);} } \
 				DEFINE_LIGHTING_TECHNIQUE(tech_name, 0, use_bumpmap, use_skinning, use_specularfactor, use_specularmap)
 				
 #define DEFINE_STANDART_TECHNIQUE_INSTANCED(tech_name, use_bumpmap, use_skinning, use_specularfactor, use_specularmap, use_aniso)	\
 				technique tech_name	\
-				{ pass P0 { VertexShader = compile vs_2_0 vs_main_standart_Instanced(PCF_NONE, use_bumpmap, false); \
-							PixelShader = compile PS_2_X ps_main_standart(PCF_NONE, use_bumpmap, use_specularfactor, use_specularmap, true, use_aniso);} } \
+				{ pass P0 { VertexShader = compile VS_PROFILE vs_main_standart_Instanced(PCF_NONE, use_bumpmap, false); \
+							PixelShader = compile PS_PROFILE_HIGH ps_main_standart(PCF_NONE, use_bumpmap, use_specularfactor, use_specularmap, true, use_aniso);} } \
 				technique tech_name##_SHDW	\
-				{ pass P0 { VertexShader = compile vs_2_0 vs_main_standart_Instanced(PCF_DEFAULT, use_bumpmap, false); \
-							PixelShader = compile PS_2_X ps_main_standart(PCF_DEFAULT, use_bumpmap, use_specularfactor, use_specularmap, true, use_aniso);} } \
+				{ pass P0 { VertexShader = compile VS_PROFILE vs_main_standart_Instanced(PCF_DEFAULT, use_bumpmap, false); \
+							PixelShader = compile PS_PROFILE_HIGH ps_main_standart(PCF_DEFAULT, use_bumpmap, use_specularfactor, use_specularmap, true, use_aniso);} } \
 				technique tech_name##_SHDWNVIDIA	\
-				{ pass P0 { VertexShader = compile vs_2_0 vs_main_standart_Instanced(PCF_NVIDIA, use_bumpmap, false); \
-							PixelShader = compile ps_2_a ps_main_standart(PCF_NVIDIA, use_bumpmap, use_specularfactor, use_specularmap, true, use_aniso);} } // lighting?
+				{ pass P0 { VertexShader = compile VS_PROFILE vs_main_standart_Instanced(PCF_NVIDIA, use_bumpmap, false); \
+							PixelShader = compile PS_PROFILE_EXT ps_main_standart(PCF_NVIDIA, use_bumpmap, use_specularfactor, use_specularmap, true, use_aniso);} } // lighting?
 							
 							
 #define DEFINE_STANDART_TECHNIQUE_HIGH_INSTANCED(tech_name, use_bumpmap, use_skinning, use_specularfactor, use_specularmap, use_aniso)	\
 				technique tech_name	\
-				{ pass P0 { VertexShader = compile vs_2_0 vs_main_standart_Instanced(PCF_NONE, use_bumpmap, use_skinning); \
-							PixelShader = compile PS_2_X ps_main_standart(PCF_NONE, use_bumpmap, use_specularfactor, use_specularmap, true, use_aniso);} } \
+				{ pass P0 { VertexShader = compile VS_PROFILE vs_main_standart_Instanced(PCF_NONE, use_bumpmap, use_skinning); \
+							PixelShader = compile PS_PROFILE_HIGH ps_main_standart(PCF_NONE, use_bumpmap, use_specularfactor, use_specularmap, true, use_aniso);} } \
 				technique tech_name##_SHDW	\
-				{ pass P0 { VertexShader = compile vs_2_0 vs_main_standart_Instanced(PCF_DEFAULT, use_bumpmap, use_skinning); \
-							PixelShader = compile PS_2_X ps_main_standart(PCF_DEFAULT, use_bumpmap, use_specularfactor, use_specularmap, true, use_aniso);} } \
+				{ pass P0 { VertexShader = compile VS_PROFILE vs_main_standart_Instanced(PCF_DEFAULT, use_bumpmap, use_skinning); \
+							PixelShader = compile PS_PROFILE_HIGH ps_main_standart(PCF_DEFAULT, use_bumpmap, use_specularfactor, use_specularmap, true, use_aniso);} } \
 				technique tech_name##_SHDWNVIDIA	\
-				{ pass P0 { VertexShader = compile vs_2_0 vs_main_standart_Instanced(PCF_NVIDIA, use_bumpmap, use_skinning); \
-							PixelShader = compile ps_2_a ps_main_standart(PCF_NVIDIA, use_bumpmap, use_specularfactor, use_specularmap, true, use_aniso);} } 
+				{ pass P0 { VertexShader = compile VS_PROFILE vs_main_standart_Instanced(PCF_NVIDIA, use_bumpmap, use_skinning); \
+							PixelShader = compile PS_PROFILE_EXT ps_main_standart(PCF_NVIDIA, use_bumpmap, use_specularfactor, use_specularmap, true, use_aniso);} } 
 
 #endif //USE_PRECOMPILED_SHADER_LISTS
 
@@ -3356,27 +3468,27 @@ technique standart_skin_bump_nospecmap_high_aniso
 {
 	pass P0
 	{
-		VertexShader = compile vs_2_0 vs_main_standart(PCF_NONE, true, true);
-		//PixelShader = compile PS_2_X ps_main_standart(PCF_NONE, true, true, false, true, true);
-		PixelShader = compile PS_2_X ps_main_standart_old_good(PCF_NONE, false, true);
+		VertexShader = compile VS_PROFILE vs_main_standart(PCF_NONE, true, true);
+		//PixelShader = compile PS_PROFILE_HIGH ps_main_standart(PCF_NONE, true, true, false, true, true);
+		PixelShader = compile PS_PROFILE_HIGH ps_main_standart_old_good(PCF_NONE, false, true);
 	}
 }
 technique standart_skin_bump_nospecmap_high_aniso_SHDW
 {
 	pass P0
 	{
-		VertexShader = compile vs_2_0 vs_main_standart(PCF_DEFAULT, true, true);
-		//PixelShader = compile PS_2_X ps_main_standart(PCF_DEFAULT, true, true, false, true, true);
-		PixelShader = compile PS_2_X ps_main_standart_old_good(PCF_DEFAULT, false, true);
+		VertexShader = compile VS_PROFILE vs_main_standart(PCF_DEFAULT, true, true);
+		//PixelShader = compile PS_PROFILE_HIGH ps_main_standart(PCF_DEFAULT, true, true, false, true, true);
+		PixelShader = compile PS_PROFILE_HIGH ps_main_standart_old_good(PCF_DEFAULT, false, true);
 	}
 }
 technique standart_skin_bump_nospecmap_high_aniso_SHDWNVIDIA
 {
 	pass P0
 	{
-		VertexShader = compile vs_2_a vs_main_standart(PCF_NVIDIA, true, true);
-		//PixelShader = compile ps_2_a ps_main_standart(PCF_NVIDIA, true, true, false, true, true);
-		PixelShader = compile ps_2_a ps_main_standart_old_good(PCF_NVIDIA, false, true);
+		VertexShader = compile VS_PROFILE_EXT vs_main_standart(PCF_NVIDIA, true, true);
+		//PixelShader = compile PS_PROFILE_EXT ps_main_standart(PCF_NVIDIA, true, true, false, true, true);
+		PixelShader = compile PS_PROFILE_EXT ps_main_standart_old_good(PCF_NVIDIA, false, true);
 	}
 }
 
@@ -3385,27 +3497,27 @@ technique standart_skin_bump_specmap_high_aniso
 {
 	pass P0
 	{
-		VertexShader = compile vs_2_0 vs_main_standart(PCF_NONE, true, true);
-		//PixelShader = compile PS_2_X ps_main_standart(PCF_NONE, true, true, true, true, true);
-		PixelShader = compile PS_2_X ps_main_standart_old_good(PCF_NONE, true, true);
+		VertexShader = compile VS_PROFILE vs_main_standart(PCF_NONE, true, true);
+		//PixelShader = compile PS_PROFILE_HIGH ps_main_standart(PCF_NONE, true, true, true, true, true);
+		PixelShader = compile PS_PROFILE_HIGH ps_main_standart_old_good(PCF_NONE, true, true);
 	}
 }
 technique standart_skin_bump_specmap_high_aniso_SHDW
 {
 	pass P0
 	{
-		VertexShader = compile vs_2_0 vs_main_standart(PCF_DEFAULT, true, true);
-		//PixelShader = compile PS_2_X ps_main_standart(PCF_DEFAULT, true, true, true, true, true);
-		PixelShader = compile PS_2_X ps_main_standart_old_good(PCF_DEFAULT, true, true);
+		VertexShader = compile VS_PROFILE vs_main_standart(PCF_DEFAULT, true, true);
+		//PixelShader = compile PS_PROFILE_HIGH ps_main_standart(PCF_DEFAULT, true, true, true, true, true);
+		PixelShader = compile PS_PROFILE_HIGH ps_main_standart_old_good(PCF_DEFAULT, true, true);
 	}
 }
 technique standart_skin_bump_specmap_high_aniso_SHDWNVIDIA
 {
 	pass P0
 	{
-		VertexShader = compile vs_2_a vs_main_standart(PCF_NVIDIA, true, true);
-		//PixelShader = compile ps_2_a ps_main_standart(PCF_NVIDIA, true, true, true, true);
-		PixelShader = compile ps_2_a ps_main_standart_old_good(PCF_NVIDIA, true, true);
+		VertexShader = compile VS_PROFILE_EXT vs_main_standart(PCF_NVIDIA, true, true);
+		//PixelShader = compile PS_PROFILE_EXT ps_main_standart(PCF_NVIDIA, true, true, true, true);
+		PixelShader = compile PS_PROFILE_EXT ps_main_standart_old_good(PCF_NVIDIA, true, true);
 	}
 }
 
@@ -3476,6 +3588,7 @@ VS_OUTPUT_SIMPLE_HAIR vs_hair (uniform const int PcfMode, float4 vPosition : POS
 	float d = length(P);
 
 	Out.Fog = get_fog_amount_new(d, vWorldPos.z);
+	CLAMP_COLOR_OUTPUT(Out.Color);
 	return Out;
 }
 PS_OUTPUT ps_hair(VS_OUTPUT_SIMPLE_HAIR In, uniform const int PcfMode)
@@ -3510,6 +3623,7 @@ PS_OUTPUT ps_hair(VS_OUTPUT_SIMPLE_HAIR In, uniform const int PcfMode)
 	}
 	Output.RGBColor =  final_col * total_light;
 	OUTPUT_GAMMA(Output.RGBColor.rgb);
+	APPLY_FOG(Output.RGBColor.rgb, In.Fog);
 	return Output;
 }
 
@@ -3593,6 +3707,7 @@ VS_OUTPUT_HAIR vs_hair_aniso (uniform const int PcfMode, VS_INPUT_HAIR In)
 	float d = length(P);
 
 	Out.Fog = get_fog_amount_new(d, vWorldPos.z);
+	CLAMP_COLOR_OUTPUT(Out.VertexColor);
 	return Out;
 }
 PS_OUTPUT ps_hair_aniso(VS_OUTPUT_HAIR In, uniform const int PcfMode)
@@ -3642,6 +3757,7 @@ PS_OUTPUT ps_hair_aniso(VS_OUTPUT_HAIR In, uniform const int PcfMode)
 	
 	Output.RGBColor = saturate(Output.RGBColor);	//do not bloom!	
 	
+	APPLY_FOG(Output.RGBColor.rgb, In.Fog);
 	return Output;
 }
 
@@ -3649,24 +3765,24 @@ technique hair_shader_aniso
 {
 	pass P0
 	{
-		VertexShader = compile vs_2_0 vs_hair_aniso(PCF_NONE);
-		PixelShader = compile PS_2_X ps_hair_aniso(PCF_NONE);
+		VertexShader = compile VS_PROFILE vs_hair_aniso(PCF_NONE);
+		PixelShader = compile PS_PROFILE_HIGH ps_hair_aniso(PCF_NONE);
 	}
 }
 technique hair_shader_aniso_SHDW
 {
 	pass P0
 	{
-		VertexShader = compile vs_2_0 vs_hair_aniso(PCF_DEFAULT);
-		PixelShader = compile PS_2_X ps_hair_aniso(PCF_DEFAULT);
+		VertexShader = compile VS_PROFILE vs_hair_aniso(PCF_DEFAULT);
+		PixelShader = compile PS_PROFILE_HIGH ps_hair_aniso(PCF_DEFAULT);
 	}
 }
 technique hair_shader_aniso_SHDWNVIDIA
 {
 	pass P0
 	{
-		VertexShader = compile vs_2_a vs_hair_aniso(PCF_NVIDIA);
-		PixelShader = compile ps_2_a ps_hair_aniso(PCF_NVIDIA);
+		VertexShader = compile VS_PROFILE_EXT vs_hair_aniso(PCF_NVIDIA);
+		PixelShader = compile PS_PROFILE_EXT ps_hair_aniso(PCF_NVIDIA);
 	}
 }
 
@@ -3730,6 +3846,7 @@ VS_OUTPUT_SIMPLE_FACE vs_face (uniform const int PcfMode, float4 vPosition : POS
 	float d = length(P);
 
 	Out.Fog = get_fog_amount_new(d, vWorldPos.z);
+	CLAMP_COLOR_OUTPUT(Out.Color);
 	return Out;
 }
 PS_OUTPUT ps_face(VS_OUTPUT_SIMPLE_FACE In, uniform const int PcfMode)
@@ -3759,6 +3876,7 @@ PS_OUTPUT ps_face(VS_OUTPUT_SIMPLE_FACE In, uniform const int PcfMode)
 	OUTPUT_GAMMA(Output.RGBColor.rgb);
 	Output.RGBColor.a = vMaterialColor.a;
 	
+	APPLY_FOG(Output.RGBColor.rgb, In.Fog);
 	return Output;
 }
 
@@ -3916,6 +4034,10 @@ VS_OUTPUT_STANDART vs_main_standart_face_mod (uniform const int PcfMode,
 	float d = length(P);
 	Out.Fog = get_fog_amount_new(d, vWorldPos.z);
 
+	CLAMP_COLOR_OUTPUT(Out.VertexColor);
+	#ifdef INCLUDE_VERTEX_LIGHTING
+	CLAMP_COLOR_OUTPUT(Out.VertexLighting);
+	#endif
 	return Out;
 }
 
@@ -4019,6 +4141,7 @@ PS_OUTPUT ps_main_standart_face_mod( VS_OUTPUT_STANDART In, uniform const int Pc
 	//Output.RGBColor.rgb += In.VertexLighting;
 	//Output.RGBColor.a = 1;
 
+	APPLY_FOG(Output.RGBColor.rgb, In.Fog);
 	return Output;
 }
 
@@ -4027,16 +4150,16 @@ technique face_shader_high
 {
 	pass P0
 	{
-		VertexShader = compile vs_2_0 vs_main_standart_face_mod(PCF_NONE, true, false);
-		PixelShader = compile ps_2_0 ps_main_standart_face_mod(PCF_NONE, true, false);
+		VertexShader = compile VS_PROFILE vs_main_standart_face_mod(PCF_NONE, true, false);
+		PixelShader = compile PS_PROFILE ps_main_standart_face_mod(PCF_NONE, true, false);
 	}
 }
 technique face_shader_high_SHDW
 {
 	pass P0
 	{
-		VertexShader = compile vs_2_0 vs_main_standart_face_mod(PCF_DEFAULT, true, false);
-		PixelShader = compile ps_2_0 ps_main_standart_face_mod(PCF_DEFAULT, true, false);
+		VertexShader = compile VS_PROFILE vs_main_standart_face_mod(PCF_DEFAULT, true, false);
+		PixelShader = compile PS_PROFILE ps_main_standart_face_mod(PCF_DEFAULT, true, false);
 
 	}
 }
@@ -4044,24 +4167,24 @@ technique face_shader_high_SHDWNVIDIA
 {
 	pass P0
 	{
-		VertexShader = compile vs_2_a vs_main_standart_face_mod(PCF_NVIDIA, true, false);
-		PixelShader = compile ps_2_a ps_main_standart_face_mod(PCF_NVIDIA, true, false);
+		VertexShader = compile VS_PROFILE_EXT vs_main_standart_face_mod(PCF_NVIDIA, true, false);
+		PixelShader = compile PS_PROFILE_EXT ps_main_standart_face_mod(PCF_NVIDIA, true, false);
 	}
 }
 technique face_shader_skin_high
 {
 	pass P0
 	{
-		VertexShader = compile vs_2_0 vs_main_standart_face_mod(PCF_NONE, true, true);
-		PixelShader = compile ps_2_0 ps_main_standart_face_mod(PCF_NONE, true, false);
+		VertexShader = compile VS_PROFILE vs_main_standart_face_mod(PCF_NONE, true, true);
+		PixelShader = compile PS_PROFILE ps_main_standart_face_mod(PCF_NONE, true, false);
 	}
 }
 technique face_shader_skin_high_SHDW
 {
 	pass P0
 	{
-		VertexShader = compile vs_2_0 vs_main_standart_face_mod(PCF_DEFAULT, true, true);
-		PixelShader = compile ps_2_0 ps_main_standart_face_mod(PCF_DEFAULT, true, false);
+		VertexShader = compile VS_PROFILE vs_main_standart_face_mod(PCF_DEFAULT, true, true);
+		PixelShader = compile PS_PROFILE ps_main_standart_face_mod(PCF_DEFAULT, true, false);
 
 	}
 }
@@ -4069,8 +4192,8 @@ technique face_shader_skin_high_SHDWNVIDIA
 {
 	pass P0
 	{
-		VertexShader = compile vs_2_a vs_main_standart_face_mod(PCF_NVIDIA, true, true);
-		PixelShader = compile ps_2_a ps_main_standart_face_mod(PCF_NVIDIA, true, false);
+		VertexShader = compile VS_PROFILE_EXT vs_main_standart_face_mod(PCF_NVIDIA, true, true);
+		PixelShader = compile PS_PROFILE_EXT ps_main_standart_face_mod(PCF_NVIDIA, true, false);
 	}
 }
 
@@ -4081,16 +4204,16 @@ technique faceshader_high_specular
 {
 	pass P0
 	{
-		VertexShader = compile vs_2_0 vs_main_standart_face_mod(PCF_NONE, true, false);
-		PixelShader = compile PS_2_X ps_main_standart_face_mod(PCF_NONE, true, true);
+		VertexShader = compile VS_PROFILE vs_main_standart_face_mod(PCF_NONE, true, false);
+		PixelShader = compile PS_PROFILE_HIGH ps_main_standart_face_mod(PCF_NONE, true, true);
 	}
 }
 technique faceshader_high_specular_SHDW
 {
 	pass P0
 	{
-		VertexShader = compile vs_2_0 vs_main_standart_face_mod(PCF_DEFAULT, true, false);
-		PixelShader = compile PS_2_X ps_main_standart_face_mod(PCF_DEFAULT, true, true);
+		VertexShader = compile VS_PROFILE vs_main_standart_face_mod(PCF_DEFAULT, true, false);
+		PixelShader = compile PS_PROFILE_HIGH ps_main_standart_face_mod(PCF_DEFAULT, true, true);
 
 	}
 }
@@ -4098,24 +4221,24 @@ technique faceshader_high_specular_SHDWNVIDIA
 {
 	pass P0
 	{
-		VertexShader = compile vs_2_a vs_main_standart_face_mod(PCF_NVIDIA, true, false);
-		PixelShader = compile ps_2_a ps_main_standart_face_mod(PCF_NVIDIA, true, true);
+		VertexShader = compile VS_PROFILE_EXT vs_main_standart_face_mod(PCF_NVIDIA, true, false);
+		PixelShader = compile PS_PROFILE_EXT ps_main_standart_face_mod(PCF_NVIDIA, true, true);
 	}
 }
 technique faceshader_skin_high_specular
 {
 	pass P0
 	{
-		VertexShader = compile vs_2_0 vs_main_standart_face_mod(PCF_NONE, true, true);
-		PixelShader = compile PS_2_X ps_main_standart_face_mod(PCF_NONE, true, true);
+		VertexShader = compile VS_PROFILE vs_main_standart_face_mod(PCF_NONE, true, true);
+		PixelShader = compile PS_PROFILE_HIGH ps_main_standart_face_mod(PCF_NONE, true, true);
 	}
 }
 technique faceshader_skin_high_specular_SHDW
 {
 	pass P0
 	{
-		VertexShader = compile vs_2_0 vs_main_standart_face_mod(PCF_DEFAULT, true, true);
-		PixelShader = compile PS_2_X ps_main_standart_face_mod(PCF_DEFAULT, true, true);
+		VertexShader = compile VS_PROFILE vs_main_standart_face_mod(PCF_DEFAULT, true, true);
+		PixelShader = compile PS_PROFILE_HIGH ps_main_standart_face_mod(PCF_DEFAULT, true, true);
 
 	}
 }
@@ -4123,8 +4246,8 @@ technique faceshader_skin_high_specular_SHDWNVIDIA
 {
 	pass P0
 	{
-		VertexShader = compile vs_2_a vs_main_standart_face_mod(PCF_NVIDIA, true, true);
-		PixelShader = compile ps_2_a ps_main_standart_face_mod(PCF_NVIDIA, true, true);
+		VertexShader = compile VS_PROFILE_EXT vs_main_standart_face_mod(PCF_NVIDIA, true, true);
+		PixelShader = compile PS_PROFILE_EXT ps_main_standart_face_mod(PCF_NVIDIA, true, true);
 	}
 }
 
@@ -4136,16 +4259,16 @@ technique faceshader_simple
 {
 	pass P0
 	{
-		VertexShader = compile vs_2_0 vs_main_standart_face_mod(PCF_NONE, false, false);
-		PixelShader = compile ps_2_0 ps_main_standart_face_mod(PCF_NONE, false, false);
+		VertexShader = compile VS_PROFILE vs_main_standart_face_mod(PCF_NONE, false, false);
+		PixelShader = compile PS_PROFILE ps_main_standart_face_mod(PCF_NONE, false, false);
 	}
 }
 technique faceshader_simple_SHDW
 {
 	pass P0
 	{
-		VertexShader = compile vs_2_0 vs_main_standart_face_mod(PCF_DEFAULT, false, false);
-		PixelShader = compile ps_2_0 ps_main_standart_face_mod(PCF_DEFAULT, false, false);
+		VertexShader = compile VS_PROFILE vs_main_standart_face_mod(PCF_DEFAULT, false, false);
+		PixelShader = compile PS_PROFILE ps_main_standart_face_mod(PCF_DEFAULT, false, false);
 
 	}
 }
@@ -4153,24 +4276,24 @@ technique faceshader_simple_SHDWNVIDIA
 {
 	pass P0
 	{
-		VertexShader = compile vs_2_a vs_main_standart_face_mod(PCF_NVIDIA, false, false);
-		PixelShader = compile ps_2_a ps_main_standart_face_mod(PCF_NVIDIA, false, false);
+		VertexShader = compile VS_PROFILE_EXT vs_main_standart_face_mod(PCF_NVIDIA, false, false);
+		PixelShader = compile PS_PROFILE_EXT ps_main_standart_face_mod(PCF_NVIDIA, false, false);
 	}
 }
 technique faceshader_skin_simple
 {
 	pass P0
 	{
-		VertexShader = compile vs_2_0 vs_main_standart_face_mod(PCF_NONE, false, true);
-		PixelShader = compile ps_2_0 ps_main_standart_face_mod(PCF_NONE, false, false);
+		VertexShader = compile VS_PROFILE vs_main_standart_face_mod(PCF_NONE, false, true);
+		PixelShader = compile PS_PROFILE ps_main_standart_face_mod(PCF_NONE, false, false);
 	}
 }
 technique faceshader_skin_simple_SHDW
 {
 	pass P0
 	{
-		VertexShader = compile vs_2_0 vs_main_standart_face_mod(PCF_DEFAULT, false, true);
-		PixelShader = compile ps_2_0 ps_main_standart_face_mod(PCF_DEFAULT, false, false);
+		VertexShader = compile VS_PROFILE vs_main_standart_face_mod(PCF_DEFAULT, false, true);
+		PixelShader = compile PS_PROFILE ps_main_standart_face_mod(PCF_DEFAULT, false, false);
 
 	}
 }
@@ -4178,8 +4301,8 @@ technique faceshader_skin_simple_SHDWNVIDIA
 {
 	pass P0
 	{
-		VertexShader = compile vs_2_a vs_main_standart_face_mod(PCF_NVIDIA, false, true);
-		PixelShader = compile ps_2_a ps_main_standart_face_mod(PCF_NVIDIA, false, false);
+		VertexShader = compile VS_PROFILE_EXT vs_main_standart_face_mod(PCF_NVIDIA, false, true);
+		PixelShader = compile PS_PROFILE_EXT ps_main_standart_face_mod(PCF_NVIDIA, false, false);
 	}
 }
 
@@ -4238,6 +4361,7 @@ VS_OUTPUT vs_main_skin (float4 vPosition : POSITION, float3 vNormal : NORMAL, fl
 	float d = length(P);
 	Out.Fog = get_fog_amount_new(d, vWorldPos.z);
 
+	CLAMP_COLOR_OUTPUT(Out.Color);
 	return Out;
 }
 
@@ -4245,7 +4369,7 @@ technique skin_diffuse
 {
 	pass P0
 	{
-		VertexShader = compile vs_2_0 vs_main_skin(PCF_NONE);
+		VertexShader = compile VS_PROFILE vs_main_skin(PCF_NONE);
 		PixelShader = ps_main_compiled_PCF_NONE;
 	}
 }
@@ -4253,7 +4377,7 @@ technique skin_diffuse_SHDW
 {
 	pass P0
 	{
-		VertexShader = compile vs_2_0 vs_main_skin(PCF_DEFAULT);
+		VertexShader = compile VS_PROFILE vs_main_skin(PCF_DEFAULT);
 		PixelShader = ps_main_compiled_PCF_DEFAULT;
 	}
 }
@@ -4261,7 +4385,7 @@ technique skin_diffuse_SHDWNVIDIA
 {
 	pass P0
 	{
-		VertexShader = compile vs_2_a vs_main_skin(PCF_NVIDIA);
+		VertexShader = compile VS_PROFILE_EXT vs_main_skin(PCF_NVIDIA);
 		PixelShader = ps_main_compiled_PCF_NVIDIA;
 	}
 }
@@ -4326,6 +4450,7 @@ VS_OUTPUT_FLORA vs_flora(uniform const int PcfMode, float4 vPosition : POSITION,
 	float d = length(P);
 	Out.Fog = get_fog_amount_new(d, vWorldPos.z);
 
+	CLAMP_COLOR_OUTPUT(Out.Color);
 	return Out;
 }
 
@@ -4368,6 +4493,7 @@ VS_OUTPUT_FLORA vs_flora_Instanced(uniform const int PcfMode, float4 vPosition :
 	float d = length(P);
 	Out.Fog = get_fog_amount_new(d, vWorldPos.z);
 
+	CLAMP_COLOR_OUTPUT(Out.Color);
 	return Out;
 }
 
@@ -4393,6 +4519,7 @@ PS_OUTPUT ps_flora(VS_OUTPUT_FLORA In, uniform const int PcfMode)
 	//Output.RGBColor = tex_col * In.Color;
 	OUTPUT_GAMMA(Output.RGBColor.rgb);
 	
+	APPLY_FOG(Output.RGBColor.rgb, In.Fog);
 	return Output;
 }
 
@@ -4412,6 +4539,7 @@ VS_OUTPUT_FLORA_NO_SHADOW vs_flora_no_shadow(float4 vPosition : POSITION, float4
 	float d = length(P);
 	Out.Fog = get_fog_amount_new(d, vWorldPos.z);
 
+	CLAMP_COLOR_OUTPUT(Out.Color);
 	return Out;
 }
 
@@ -4426,6 +4554,7 @@ PS_OUTPUT ps_flora_no_shadow(VS_OUTPUT_FLORA_NO_SHADOW In)
 	Output.RGBColor = tex_col * In.Color;
 	OUTPUT_GAMMA(Output.RGBColor.rgb);
 	
+	APPLY_FOG(Output.RGBColor.rgb, In.Fog);
 	return Output;
 }
 
@@ -4462,6 +4591,7 @@ VS_OUTPUT_FLORA vs_grass(uniform const int PcfMode, float4 vPosition : POSITION,
 
 	Out.Color.a = min(1.0f,(1.0f - (d / grass_detail)) * 2.0f);
 
+	CLAMP_COLOR_OUTPUT(Out.Color);
 	return Out;
 }
 
@@ -4489,6 +4619,7 @@ PS_OUTPUT ps_grass(VS_OUTPUT_FLORA In, uniform const int PcfMode)
 	//	Output.RGBColor = tex_col * In.Color;
 	OUTPUT_GAMMA(Output.RGBColor.rgb);
 	
+	APPLY_FOG(Output.RGBColor.rgb, In.Fog);
 	return Output;
 }
 
@@ -4510,6 +4641,7 @@ VS_OUTPUT_FLORA_NO_SHADOW vs_grass_no_shadow(float4 vPosition : POSITION, float4
 
 	Out.Color.a = min(1.0f,(1.0f - (d / grass_detail)) * 2.0f);
 
+	CLAMP_COLOR_OUTPUT(Out.Color);
 	return Out;
 }
 
@@ -4524,6 +4656,7 @@ PS_OUTPUT ps_grass_no_shadow(VS_OUTPUT_FLORA_NO_SHADOW In)
 
 	Output.RGBColor = tex_col * In.Color;
 	OUTPUT_GAMMA(Output.RGBColor.rgb);
+	APPLY_FOG(Output.RGBColor.rgb, In.Fog);
 	return Output;
 }
 
@@ -4533,8 +4666,8 @@ technique flora_PRESHADED
 {
 	pass P0
 	{
-		VertexShader = compile vs_2_0 vs_flora_no_shadow();
-		PixelShader = compile ps_2_0 ps_flora_no_shadow();
+		VertexShader = compile VS_PROFILE vs_flora_no_shadow();
+		PixelShader = compile PS_PROFILE ps_flora_no_shadow();
 	}
 }
 DEFINE_LIGHTING_TECHNIQUE(flora, 0, 0, 0, 0, 0)
@@ -4547,8 +4680,8 @@ technique grass_no_shadow
 {
 	pass P0
 	{
-		VertexShader = compile vs_2_0 vs_grass_no_shadow();
-		PixelShader = compile ps_2_0 ps_grass_no_shadow();
+		VertexShader = compile VS_PROFILE vs_grass_no_shadow();
+		PixelShader = compile PS_PROFILE ps_grass_no_shadow();
 	}
 }
 
@@ -4558,8 +4691,8 @@ technique grass_PRESHADED
 {
 	pass P0
 	{
-		VertexShader = compile vs_2_0 vs_grass_no_shadow();
-		PixelShader = compile ps_2_0 ps_grass_no_shadow();
+		VertexShader = compile VS_PROFILE vs_grass_no_shadow();
+		PixelShader = compile PS_PROFILE ps_grass_no_shadow();
 	}
 }
 DEFINE_LIGHTING_TECHNIQUE(grass, 0, 0, 0, 0, 0)
@@ -4630,6 +4763,7 @@ VS_OUTPUT_MAP vs_main_map(uniform const int PcfMode, float4 vPosition : POSITION
 	float d = length(P);
 
 	Out.Fog = get_fog_amount_new(d, vWorldPos.z);
+	CLAMP_COLOR_OUTPUT(Out.Color);
 	return Out;
 }
 PS_OUTPUT ps_main_map(VS_OUTPUT_MAP In, uniform const int PcfMode)
@@ -4656,6 +4790,7 @@ PS_OUTPUT ps_main_map(VS_OUTPUT_MAP In, uniform const int PcfMode)
 	// gamma correct
 	OUTPUT_GAMMA(Output.RGBColor.rgb);
 	
+	APPLY_FOG(Output.RGBColor.rgb, In.Fog);
 	return Output;
 }
 
@@ -4739,6 +4874,7 @@ VS_OUTPUT_MAP_BUMP vs_main_map_bump(uniform const int PcfMode, float4 vPosition 
 	float d = length(P);
 
 	Out.Fog = get_fog_amount_new(d, vWorldPos.z);
+	CLAMP_COLOR_OUTPUT(Out.Color);
 	return Out;
 }
 PS_OUTPUT ps_main_map_bump(VS_OUTPUT_MAP_BUMP In, uniform const int PcfMode)
@@ -4773,6 +4909,7 @@ PS_OUTPUT ps_main_map_bump(VS_OUTPUT_MAP_BUMP In, uniform const int PcfMode)
 	OUTPUT_GAMMA(Output.RGBColor.rgb);
 	
 	
+	APPLY_FOG(Output.RGBColor.rgb, In.Fog);
 	return Output;
 }
 
@@ -4844,6 +4981,7 @@ VS_OUTPUT_MAP_MOUNTAIN vs_map_mountain(uniform const int PcfMode, float4 vPositi
 	float d = length(P);
 
 	Out.Fog = get_fog_amount_new(d, vWorldPos.z);
+	CLAMP_COLOR_OUTPUT(Out.Color);
 	return Out;
 }
 
@@ -4879,6 +5017,7 @@ PS_OUTPUT ps_map_mountain(VS_OUTPUT_MAP_MOUNTAIN In, uniform const int PcfMode)
 	OUTPUT_GAMMA(Output.RGBColor.rgb);
 	
 	
+	APPLY_FOG(Output.RGBColor.rgb, In.Fog);
 	return Output;
 }
 
@@ -4958,6 +5097,7 @@ VS_OUTPUT_MAP_MOUNTAIN_BUMP vs_map_mountain_bump(uniform const int PcfMode, floa
 	float d = length(P);
 
 	Out.Fog = get_fog_amount_new(d, vWorldPos.z);
+	CLAMP_COLOR_OUTPUT(Out.Color);
 	return Out;
 }
 PS_OUTPUT ps_map_mountain_bump(VS_OUTPUT_MAP_MOUNTAIN_BUMP In, uniform const int PcfMode)
@@ -5009,6 +5149,7 @@ PS_OUTPUT ps_map_mountain_bump(VS_OUTPUT_MAP_MOUNTAIN_BUMP In, uniform const int
 	OUTPUT_GAMMA(Output.RGBColor.rgb);
 	
 	
+	APPLY_FOG(Output.RGBColor.rgb, In.Fog);
 	return Output;
 }
 
@@ -5077,6 +5218,7 @@ VS_OUTPUT_MAP_WATER vs_map_water (uniform const bool reflections, float4 vPositi
 	float d = length(P);
 	Out.Fog = get_fog_amount_new(d, vWorldPos.z);
 	
+	CLAMP_COLOR_OUTPUT(Out.Color);
 	return Out;
 }
 PS_OUTPUT ps_map_water(uniform const bool reflections, VS_OUTPUT_MAP_WATER In) 
@@ -5121,6 +5263,7 @@ PS_OUTPUT ps_map_water(uniform const bool reflections, VS_OUTPUT_MAP_WATER In)
 	
 	Output.RGBColor.a = In.Color.a * tex_col.a;
 	
+	APPLY_FOG(Output.RGBColor.rgb, In.Fog);
 	return Output;
 }
 
@@ -5128,16 +5271,16 @@ technique map_water
 {
 	pass P0
 	{
-		VertexShader = compile vs_2_0 vs_map_water(false);
-		PixelShader = compile ps_2_0 ps_map_water(false);
+		VertexShader = compile VS_PROFILE vs_map_water(false);
+		PixelShader = compile PS_PROFILE ps_map_water(false);
 	}
 }
 technique map_water_high
 {
 	pass P0
 	{
-		VertexShader = compile vs_2_0 vs_map_water(true);
-		PixelShader = compile ps_2_0 ps_map_water(true);
+		VertexShader = compile VS_PROFILE vs_map_water(true);
+		PixelShader = compile PS_PROFILE ps_map_water(true);
 	}
 }
 #endif
@@ -5179,6 +5322,7 @@ VS_DEPTHED_FLARE vs_main_depthed_flare(float4 vPosition : POSITION, float4 vColo
 	float d = length(P);
 	Out.Fog = get_fog_amount_new(d, vWorldPos.z);
 
+	CLAMP_COLOR_OUTPUT(Out.Color);
 	return Out;
 }
 
@@ -5219,18 +5363,19 @@ PS_OUTPUT ps_main_depthed_flare(VS_DEPTHED_FLARE In, uniform const bool sun_like
 	//Output.RGBColor.rgb = float3(0.8,0,0);
 	//Output.RGBColor.w = 1;
 	
+	APPLY_FOG(Output.RGBColor.rgb, In.Fog);
 	return Output;
 }
 
 
-VertexShader vs_main_depthed_flare_compiled = compile vs_2_0 vs_main_depthed_flare();
+VertexShader vs_main_depthed_flare_compiled = compile VS_PROFILE vs_main_depthed_flare();
 
 technique soft_sunflare
 {
 	pass P0
 	{
 		VertexShader = vs_main_depthed_flare_compiled;
-		PixelShader = compile ps_2_0 ps_main_depthed_flare(true,true);
+		PixelShader = compile PS_PROFILE ps_main_depthed_flare(true,true);
 	}
 }
 
@@ -5240,7 +5385,7 @@ technique soft_particle_add
 	pass P0
 	{
 		VertexShader = vs_main_depthed_flare_compiled;
-		PixelShader = compile ps_2_0 ps_main_depthed_flare(false,true);
+		PixelShader = compile PS_PROFILE ps_main_depthed_flare(false,true);
 	}
 }
 
@@ -5249,7 +5394,7 @@ technique soft_particle_modulate
 	pass P0
 	{
 		VertexShader = vs_main_depthed_flare_compiled;
-		PixelShader = compile ps_2_0 ps_main_depthed_flare(false,false);
+		PixelShader = compile PS_PROFILE ps_main_depthed_flare(false,false);
 	}
 }
 #endif
@@ -5391,14 +5536,15 @@ PS_OUTPUT ps_main_ocean( VS_OUTPUT_OCEAN In )
 	//Output.RGBColor.rgb = dot(In.PosWater.xyz, float3(0,0,1));
 	//Output.RGBColor.rgb = NdotL * vSunColor;
 	
+	APPLY_FOG(Output.RGBColor.rgb, In.Fog);
 	return Output;
 }
 technique simple_ocean
 {
 	pass P0
 	{
-		VertexShader = compile vs_2_0 vs_main_ocean();
-		PixelShader = compile ps_2_0 ps_main_ocean();
+		VertexShader = compile VS_PROFILE vs_main_ocean();
+		PixelShader = compile PS_PROFILE ps_main_ocean();
 	}
 }
 #endif
@@ -5467,6 +5613,7 @@ VS_OUTPUT_FLORA vs_flora_billboards(uniform const int PcfMode,
 	float d = length(P);
 
 	Out.Fog = get_fog_amount_new(d, vWorldPos.z);
+	CLAMP_COLOR_OUTPUT(Out.Color);
 	return Out;
 }
 
@@ -5485,6 +5632,7 @@ VS_OUTPUT_BUMP vs_main_bump_billboards (uniform const int PcfMode, float4 vPosit
 	if(dist_to_vertex < flora_detail_clip)
 	{
 		Out.Pos = float4(0,0,-1,1);	// str: we can just blend but "more vs instruction" generates less pixel to process, so faster
+		CLAMP_COLOR_OUTPUT(Out.VertexColor);
 		return Out;
 	}
 	
@@ -5534,6 +5682,7 @@ VS_OUTPUT_BUMP vs_main_bump_billboards (uniform const int PcfMode, float4 vPosit
 	float d = length(P);
 	Out.Fog = get_fog_amount_new(d, vWorldPos.z);
 
+	CLAMP_COLOR_OUTPUT(Out.VertexColor);
 	return Out;
 }
 

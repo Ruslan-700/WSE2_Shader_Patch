@@ -38,18 +38,32 @@ the module folder is considered. Handing a module's materials an effect built el
 leaves every technique that module added unresolved, and an unresolved technique falls
 back to technique 0 - which renders as corruption rather than as an error.
 
-    1. <module>\mb_wse2_2a|2b.fxo    a build made from that module's source
-    2. <module>\mb.fx               the module's own, source or compiled
-    3. <module>\mb_2a|2b.fxo        the module's own - and the search stops here
-    4. mb_wse2_2a|2b.fxo            what WSE2 ships
-    5. mb_2a|2b.fxo                 what the game shipped
+    1. <module>\mb_wse2_3_0|2a|2b.fxo   a build made from that module's source
+    2. <module>\mb.fx                  the module's own, source or compiled
+    3. <module>\mb_2a|2b.fxo           the module's own - and the search stops here
+    4. mb_wse2_3_0|2a|2b.fxo           what WSE2 ships
+    5. mb_2a|2b.fxo                    what the game shipped
+
+Steps 1 and 4 are a list of profiles tried in order within that one folder, not a single
+name: `mb_wse2_3_0.fxo` where the hardware runs shader model 3, then the `2a`/`2b` build
+chosen by pixel shader profile. A folder holding only the shader model 2 pair is served
+from it rather than falling through, which is the point of making it a list.
 
 `mb.fx` counts as the module's own effect whether it holds source or a compiled effect:
 `D3DXCreateEffectFromFile` takes either, and Viking Conquest ships a compiled one under
 that name.
 
 Setting `bUseWSE2Effect` to `false` in the `Graphics` section of `rgl_config.ini` drops
-steps 1 and 4, which is how a build that predates all of this behaved.
+steps 1 and 4, which is how a build that predates all of this behaved. `EffectShaderModel`
+in the same section picks which profile is taken instead of leaving it to the hardware: `2`
+keeps to the `2a`/`2b` pair, `3` insists on the shader model 3 build and reports a failure
+rather than quietly falling back, and `0` lets the hardware decide.
+
+**The shader model 3 build is not the default yet.** It is the same source recompiled at
+`vs_3_0`/`ps_3_0` with no change in logic, and it has not been held against the shader
+model 2 image, so `EffectShaderModel` ships as `2`. One known difference already: Direct3D
+9 does not apply fixed function fog with a `ps_3_0` pixel shader, so the shader model 3
+build draws without distance fog until the fog blend moves into the shaders.
 
 ## Requirements
 
@@ -124,6 +138,14 @@ flags that target needs - they differ between targets, and the comments in each 
 `fxc.exe` and `D3Dcompiler_47.dll` are in the repository root, so a checkout rebuilds
 without anything else installed.
 
+The compile profiles are named in the source by the job they do - `VS_PROFILE`,
+`VS_PROFILE_EXT`, `PS_PROFILE`, `PS_PROFILE_EXT`, `PS_PROFILE_HIGH` - rather than by a
+version, so one source yields both shader models. Building with `/D SHADER_MODEL_3`
+collapses all five onto `vs_3_0`/`ps_3_0`; without it they expand to exactly the profiles
+the retail source used. The root `compile_fx.bat` does all three builds. Napoleonic Wars and
+Viking Conquest build the shader model 2 pair only so far, which the search handles by
+itself.
+
 The builds are reproducible: running `compile_fx.bat` on an unchanged source produces
 an effect byte for byte identical to the one published, so a release asset can be
 checked against the sources it claims to come from.
@@ -141,7 +163,7 @@ builds can be reproduced and audited; apart from the added techniques they are u
 ## Layout
 
     mbsrc.fx                     retail Warband shader source, techniques added
-    compile_fx.bat               builds mb_wse2_2a.fxo and mb_wse2_2b.fxo from it
+    compile_fx.bat               builds mb_wse2_2a/2b/3_0.fxo from it
     fx_configuration.h           needed to compile, unchanged from the game
     fxc.exe, D3Dcompiler_47.dll  the shader compiler
 
