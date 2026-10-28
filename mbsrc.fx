@@ -281,6 +281,17 @@
 	float fShadowMapNextPixel = 1.0f / 4096;
 	float fShadowMapSize = 4096;
 
+#if defined (SHADER_MODEL_3)
+	// Spreads the shadow lookup over a wider patch of the shadow map than the single texel
+	// the stamp in GetSunAmount covers, which is what turns a shadow edge from a staircase
+	// into a gradient. A bool rather than a width, because only a bool becomes a boolean
+	// constant register: fxc gives `if b0` a real branch and flattens a comparison against
+	// an int into both paths plus a select, taps and all. The default is load-bearing the
+	// same way grass_detail's is - an engine that knows nothing of this parameter leaves it
+	// false and the shader behaves exactly as it always did.
+	bool bSoftShadows = false;
+#endif
+
 	static const float input_gamma = 2.2f;
 	float4 output_gamma = float4(2.2f, 2.2f, 2.2f, 2.2f);			//STR: float4 yapyldy
 	float4 output_gamma_inv = float4(1.0f / 2.2f, 1.0f / 2.2f, 1.0f / 2.2f, 1.0f / 2.2f);
@@ -415,12 +426,60 @@ float GetSunAmount(uniform const int PcfMode, float4 ShadowTexCoord, float2 Shad
 	float sun_amount;
 	if (PcfMode == PCF_NVIDIA)
 	{
+#if defined (SHADER_MODEL_3)
+		if (bSoftShadows)
+		{
+			// A tap here is already a hardware 2x2 comparison, so nine of them spaced two
+			// texels apart tile a 6x6 footprint with neither gaps nor overlap: three times
+			// the width of the single tap below, for nine times its fetches. The width is
+			// counted in texels, so it follows the shadow map resolution the player picked
+			// and the blur stays the same fraction of the map at every setting.
+			sun_amount = 0.0f;
+
+			[unroll] for (int y = -1; y <= 1; ++y)
+			{
+				[unroll] for (int x = -1; x <= 1; ++x)
+					sun_amount += tex2Dproj(ShadowmapTextureSampler, ShadowTexCoord + float4(float2(x, y) * (2.0f * fShadowMapNextPixel), 0.0f, 0.0f)).r;
+			}
+
+			sun_amount *= 1.0f / 9.0f;
+		}
+		else
+#endif
 		//sun_amount = tex2D(ShadowmapTextureSampler, ShadowTexCoord).r;
 		sun_amount = tex2Dproj(ShadowmapTextureSampler, ShadowTexCoord).r;
 	}
 	else
 	{
 		float2 lerps = frac(ShadowTexelPos);
+#if defined (SHADER_MODEL_3)
+		if (bSoftShadows)
+		{
+			// The same thing where the comparison is done by hand: a triangle filter
+			// reaching two texels to each side, taken on the very texel grid the stamp
+			// below lands on. Its reach has to be a whole number of texels or the weights
+			// would not add up to the same total at every sub-texel position, and a surface
+			// would pulse as the camera slid across it - one texel is the bilerp below,
+			// two is this, and there is nothing in between.
+			float4 wx = float4(1.0f - lerps.x, 2.0f - lerps.x, 1.0f + lerps.x, lerps.x);
+			float4 wy = float4(1.0f - lerps.y, 2.0f - lerps.y, 1.0f + lerps.y, lerps.y);
+
+			sun_amount = 0.0f;
+
+			[unroll] for (int y = 0; y < 4; ++y)
+			{
+				[unroll] for (int x = 0; x < 4; ++x)
+				{
+					float2 tex = ShadowTexCoord.xy + float2(x - 1, y - 1) * fShadowMapNextPixel;
+					sun_amount += ((tex2D(ShadowmapTextureSampler, tex).r < ShadowTexCoord.z)? 0.0f: 1.0f) * wx[x] * wy[y];
+				}
+			}
+
+			sun_amount *= 1.0f / 4.0f;		//each axis of weights sums to two, whatever the phase
+		}
+		else
+		{
+#endif
 		//read in bilerp stamp, doing the shadow checks
 		float sourcevals[4];
 		sourcevals[0] = (tex2D(ShadowmapTextureSampler, ShadowTexCoord).r < ShadowTexCoord.z)? 0.0f: 1.0f;
@@ -430,6 +489,9 @@ float GetSunAmount(uniform const int PcfMode, float4 ShadowTexCoord, float2 Shad
 
 		// lerp between the shadow values to calculate our light amount
 		sun_amount = lerp(lerp(sourcevals[0], sourcevals[1], lerps.x), lerp(sourcevals[2], sourcevals[3], lerps.x), lerps.y);
+#if defined (SHADER_MODEL_3)
+		}
+#endif
 	}
 	return sun_amount;
 }
