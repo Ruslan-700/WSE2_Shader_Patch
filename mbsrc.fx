@@ -289,6 +289,15 @@
 	
 	float3 vLightPosDir[NUM_LIGHTS];
 	float4 vLightDiffuse[NUM_LIGHTS];
+	// One over the square of each lamp's range, which is what point_light_window needs and
+	// saves a divide per lamp per vertex. An array of its own rather than a fourth component
+	// of vLightPosDir, which would have cost nothing in registers, because a float3 array
+	// already occupies whole ones and wastes the w. But widening that parameter would mean
+	// an engine predating this one writes three floats per element into a four float
+	// parameter and scrambles every lamp position - a worse failure than ten registers out
+	// of the seventy-odd still free. Zero is the default and means the engine never said,
+	// so the window is off and the lamp behaves exactly as it always did.
+	float vLightRangeSqInv[NUM_LIGHTS] = { 0, 0, 0, 0, 0, 0, 0, 0, 0, 0 };
 	float4 vPointLightColor;	//agerage color of lights
 	
 	float reflection_factor;
@@ -582,6 +591,18 @@ float face_NdotL(float3 n, float3 l)
 	return saturate(max(0.2f * (wNdotL + 0.9f),wNdotL));
 }
 
+// Scales 1/d^2 down to nothing by the time the lamp's range is reached. The shape is
+// 1 - (d/r)^4, squared: it sits near one through the first half of the radius and only
+// bends in the outer part, so a lamp looks the same close up and merely stops having the
+// tail that used to be cut off mid-air. Zero range means the engine never told us, and the
+// window is then off, which is what an effect loaded by an older engine wants.
+float point_light_window(float LD, float rangeSqInv)
+{
+	float t = saturate(LD * rangeSqInv);
+	t = 1.0f - t * t;
+	return t * t;
+}
+
 float4 calculate_point_lights_diffuse(const float3 vWorldPos, const float3 vWorldN, const bool face_like_NdotL, const bool exclude_0) 
 {
 	const int exclude_index = 0;
@@ -597,7 +618,7 @@ float4 calculate_point_lights_diffuse(const float3 vWorldPos, const float3 vWorl
 			float3 L = normalize(point_to_light);
 			float wNdotL = dot(vWorldN, L);
 			
-			float fAtten = VERTEX_LIGHTING_SCALER / LD;
+			float fAtten = VERTEX_LIGHTING_SCALER / LD * point_light_window(LD, vLightRangeSqInv[i]);
 			//compute diffuse color
 			if(face_like_NdotL) {
 				total += max(0.2f * (wNdotL + 0.9f), wNdotL) * vLightDiffuse[i] * fAtten;
@@ -647,7 +668,7 @@ float4 calculate_point_lights_specular(const float3 vWorldPos, const float3 vWor
 			float LD = dot(point_to_light, point_to_light);
 			float3 L = normalize(point_to_light);
 					
-			float fAtten = VERTEX_LIGHTING_SPECULAR_SCALER / LD;
+			float fAtten = VERTEX_LIGHTING_SPECULAR_SCALER / LD * point_light_window(LD, vLightRangeSqInv[i]);
 				
 			float3 vHalf = normalize( vWorldView + L );
 			total += fAtten * vLightDiffuse[i] * pow( saturate(dot(vHalf, vWorldN)), fMaterialPower); 
