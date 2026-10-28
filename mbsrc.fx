@@ -55,7 +55,13 @@
 ////////////////////////////////////////////////////////////////////////////////
 //definitions: 
 #define NUM_LIGHTS					10
-#define NUM_SIMUL_LIGHTS			4
+// How many point lights may light one mesh. It is not a second pool: NUM_LIGHTS above is
+// the pool, every point light of the render context, and this says how many of them one
+// mesh is allowed to pick. Raising it to the pool size costs constant registers and no
+// work, because the loops that read iLightIndices run iLightPointCount times, which is how
+// many lamps are really in range. The engine still decides the number, clamped to whatever
+// this array turns out to declare, so an effect left at four keeps behaving like one.
+#define NUM_SIMUL_LIGHTS			NUM_LIGHTS
 #define NUM_WORLD_MATRICES			32
 
 #define PCF_NONE					0
@@ -118,6 +124,22 @@
 	#define CLAMP_COLOR_OUTPUT(c)	(c) = saturate(c)
 #else
 	#define CLAMP_COLOR_OUTPUT(c)
+#endif
+
+// The point light sum is the one COLOR output that wants more than [0,1], and the ceiling
+// is not a guess: ps_main_standart already lets total_light reach 2.0 indoors
+// (min(total_light.rgb, 2.0f)), so clamping the interpolator to 1 made it the narrower of
+// the two and threw away half the range the pixel shader was prepared to use. It showed up
+// as the lamp limit doing nothing - a hall where four torches already reach 1.0 cannot look
+// any different with eight, because lamps five to eight land above the ceiling.
+//
+// Still a ceiling, and deliberately so: attenuation is 1/d^2 with nothing bounding it as
+// the distance goes to zero, so without a cap a surface touching a flame goes white. 2.0
+// bounds it at exactly what the pixel shader will pass through anyway.
+#if defined (SHADER_MODEL_3)
+	#define CLAMP_VERTEX_LIGHTING(c)	(c) = min(c, 2.0f)
+#else
+	#define CLAMP_VERTEX_LIGHTING(c)
 #endif
 
 // Shader model 2 had a fixed function stage blend the pixel shader output towards
@@ -226,7 +248,7 @@
 	float4 texture_offset = {0,0,0,0};
 
 	int iLightPointCount;
-	int	   iLightIndices[NUM_SIMUL_LIGHTS] = { 0, 1, 2, 3 };
+	int	   iLightIndices[NUM_SIMUL_LIGHTS] = { 0, 1, 2, 3, 4, 5, 6, 7, 8, 9 };
 	
 	bool bUseMotionBlur = false;
 	float4x4 matMotionBlur;
@@ -3070,7 +3092,7 @@ VS_OUTPUT_STANDART vs_main_standart (uniform const int PcfMode, uniform const bo
 		
 	CLAMP_COLOR_OUTPUT(Out.VertexColor);
 	#ifdef INCLUDE_VERTEX_LIGHTING
-	CLAMP_COLOR_OUTPUT(Out.VertexLighting);
+	CLAMP_VERTEX_LIGHTING(Out.VertexLighting);
 	#endif
 	return Out;
 }
@@ -3231,7 +3253,7 @@ VS_OUTPUT_STANDART vs_main_standart_Instanced (uniform const int PcfMode, unifor
 	
 	CLAMP_COLOR_OUTPUT(Out.VertexColor);
 	#ifdef INCLUDE_VERTEX_LIGHTING
-	CLAMP_COLOR_OUTPUT(Out.VertexLighting);
+	CLAMP_VERTEX_LIGHTING(Out.VertexLighting);
 	#endif
 	return Out;
 }
@@ -4209,7 +4231,7 @@ VS_OUTPUT_STANDART vs_main_standart_face_mod (uniform const int PcfMode,
 
 	CLAMP_COLOR_OUTPUT(Out.VertexColor);
 	#ifdef INCLUDE_VERTEX_LIGHTING
-	CLAMP_COLOR_OUTPUT(Out.VertexLighting);
+	CLAMP_VERTEX_LIGHTING(Out.VertexLighting);
 	#endif
 	return Out;
 }
