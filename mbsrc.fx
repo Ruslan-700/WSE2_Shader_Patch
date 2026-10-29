@@ -64,6 +64,11 @@
 #define NUM_SIMUL_LIGHTS			NUM_LIGHTS
 #define NUM_WORLD_MATRICES			32
 
+// How much brighter a highlight gets at a grazing angle than head on. A real dielectric
+// goes from about a twenty fifth of its light to all of it, which is a factor of twenty
+// five; this is an artist tuned specular already, so it only wants a nudge.
+#define SPECULAR_FRESNEL_MAX		3.0f
+
 #define PCF_NONE					0
 #define PCF_DEFAULT					1
 #define PCF_NVIDIA					2
@@ -345,6 +350,12 @@
 	//
 	// Off by default, so an engine that does not set it leaves the flat ambient alone.
 	bool bDirectionalAmbient = false;
+	// Reflectance rises as the view grazes a surface - that is why a cloak catches the
+	// light along its folds and mail along the shoulder. Blinn-Phong on its own has no
+	// such term, so everything here reflects the same amount from every angle.
+	//
+	// Off by default, so an engine that does not set it leaves the highlights alone.
+	bool bSpecularFresnel = false;
 #endif
 
 	static const float input_gamma = 2.2f;
@@ -3536,6 +3547,22 @@ PS_OUTPUT ps_main_standart ( VS_OUTPUT_STANDART In, uniform const int PcfMode,
 			specColor *= tex_col.a;
 		}
 		
+#if defined (SHADER_MODEL_3)
+		// Schlick's approximation, and the fifth power is the whole shape of it. Taken
+		// against the normal rather than the half vector: that is one dot product for the
+		// pixel instead of one per light, it applies to the point lights below for free,
+		// and at this strength the difference between the two is not visible.
+		//
+		// Folded into specColor before either light uses it, so there is one of these per
+		// pixel however many lights the surface ends up catching.
+		if (bSpecularFresnel)
+		{
+			float grazing = 1.0f - saturate(dot(normalize(In.ViewDir.xyz), normal));
+
+			specColor *= lerp(1.0f, SPECULAR_FRESNEL_MAX, pow(grazing, 5.0f));
+		}
+#endif
+
 		float4 sun_specColor = specColor * vSunColor * sun_amount;
 		
 		//sun specular
