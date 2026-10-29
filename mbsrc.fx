@@ -334,6 +334,17 @@
 	// where all nine taps land on the same spot, the hand filter at one, where its
 	// outer weights reach zero and what is left is the bilinear stamp.
 	float2 vShadowMapSoftTexels = float2(2.0f, 2.0f);
+	// Lets the ambient have a direction. Three things the engine already sends and the
+	// standart shaders throw away: the real direction of the sky light instead of straight
+	// up, which the author pinned there and marked STR_TEMP and which every other shader
+	// in this file uses properly; the fog colour, which is the colour of the air at eye
+	// level and so of the sky around the horizon; and the sun, around which the sky is
+	// always brighter and warmer than away from it. No new resource, no cube map: a cube
+	// built from the four colours the engine has would only be a lookup table for an
+	// expression that costs a handful of instructions to evaluate.
+	//
+	// Off by default, so an engine that does not set it leaves the flat ambient alone.
+	bool bDirectionalAmbient = false;
 #endif
 
 	static const float input_gamma = 2.2f;
@@ -729,7 +740,10 @@ float4 calculate_point_lights_specular(const float3 vWorldPos, const float3 vWor
 }
 
 
-float4 get_ambientTerm( int ambientTermType, float3 normal, float3 DirToSky, float sun_amount )
+float rglSquare(float x) { return x * x; }
+
+float4 get_ambientTerm( int ambientTermType, float3 normal, float3 DirToSky, float sun_amount,
+						float3 DirToSun )
 {
 	float4 ambientTerm;
 	if(ambientTermType == 0)	//constant
@@ -744,6 +758,26 @@ float4 get_ambientTerm( int ambientTermType, float3 normal, float3 DirToSky, flo
 		float lerpFactor = (dot(normal, DirToSky) + 1.0f) * 0.5f;
 		
 		float4 hemiColor = lerp( g_vGroundColorTEMP, g_vSkyColorTEMP, lerpFactor);
+#if defined (SHADER_MODEL_3)
+		if (bDirectionalAmbient)
+		{
+			// A surface facing the horizon sees neither the zenith nor the ground but the
+			// band of air between them, whose colour the fog already describes. Taken as a
+			// hue and applied as a tint, never as a level: the fog colour is an absolute
+			// radiance, and indoors the ambient is a hundredth of it, so blending toward it
+			// would have put daylight on a cellar wall. Normalising by its own brightness
+			// leaves a multiplier that averages one, so this can only shift the colour.
+			// It is uniform only and costs nothing in the shader.
+			float3 fogHue = vFogColor.rgb / (dot(vFogColor.rgb, 0.3333f) + 0.001f);
+			hemiColor.rgb *= lerp(1.0f, fogHue, 1.0f - abs(dot(normal, DirToSky)));
+
+			// And the sky is brightest around the sun. This is scattered light, not the sun
+			// itself, so it is not multiplied by the shadow term - a wall in shadow still
+			// faces that part of the sky. Wide and weak on purpose: it is meant to tint a
+			// face, not to light it.
+			hemiColor += vSunColor * (0.15f * rglSquare(saturate(dot(normal, DirToSun))));
+		}
+#endif
 		ambientTerm = hemiColor;
 	}
 	else //if(ambientTermType == 2)	//ambient cube 
@@ -3148,8 +3182,14 @@ VS_OUTPUT_STANDART vs_main_standart (uniform const int PcfMode, uniform const bo
 		float3x3 TBNMatrix = float3x3(vWorld_tangent, vWorld_binormal, vWorldN); 
 
 		Out.SunLightDir = normalize(mul(TBNMatrix, -vSunDir));
-		//Out.SkyLightDir = mul(TBNMatrix, -vSkyLightDir);
+		// Pinned to straight up by the author, marked STR_TEMP, and left that way: it is
+		// what makes the ambient here the same on every side of an object. Every other
+		// shader in this file uses the direction the engine actually sends.
+#if defined (SHADER_MODEL_3)
+		Out.SkyLightDir = bDirectionalAmbient ? mul(TBNMatrix, -vSkyLightDir) : mul(TBNMatrix, float3(0,0,1));
+#else
 		Out.SkyLightDir = mul(TBNMatrix, float3(0,0,1)); //STR_TEMP!?
+#endif
 		Out.VertexColor = vVertexColor;
 		
 		
@@ -3309,8 +3349,14 @@ VS_OUTPUT_STANDART vs_main_standart_Instanced (uniform const int PcfMode, unifor
 		float3x3 TBNMatrix = float3x3(vWorld_tangent, vWorld_binormal, vWorldN); 
 
 		Out.SunLightDir = normalize(mul(TBNMatrix, -vSunDir));
-		//Out.SkyLightDir = mul(TBNMatrix, -vSkyLightDir);
+		// Pinned to straight up by the author, marked STR_TEMP, and left that way: it is
+		// what makes the ambient here the same on every side of an object. Every other
+		// shader in this file uses the direction the engine actually sends.
+#if defined (SHADER_MODEL_3)
+		Out.SkyLightDir = bDirectionalAmbient ? mul(TBNMatrix, -vSkyLightDir) : mul(TBNMatrix, float3(0,0,1));
+#else
 		Out.SkyLightDir = mul(TBNMatrix, float3(0,0,1)); //STR_TEMP!?
+#endif
 		Out.VertexColor = vVertexColor;
 		
 		
@@ -3416,7 +3462,10 @@ PS_OUTPUT ps_main_standart ( VS_OUTPUT_STANDART In, uniform const int PcfMode,
 	//define ambient term:
 	const int ambientTermType = ( terrain_color_ambient && (HAVE_ROOM_FOR(ps2x) || !use_specularfactor) ) ? 1 : 0;
 	const float3 DirToSky = use_bumpmap ? In.SkyLightDir : float3(0.0f, 0.0f, 1.0f);
-	float4 total_light = get_ambientTerm(ambientTermType, normal, DirToSky, sun_amount);
+	// The same space the sun term below works in: tangent space when there is a normal
+	// map, world space when the interpolated normal is used as it is.
+	const float3 DirToSun = use_bumpmap ? In.SunLightDir.xyz : -vSunDir;
+	float4 total_light = get_ambientTerm(ambientTermType, normal, DirToSky, sun_amount, DirToSun);
 	
 	
 	float3 aniso_specular = 0;
@@ -3568,7 +3617,7 @@ PS_OUTPUT ps_main_standart_old_good( VS_OUTPUT_STANDART In, uniform const int Pc
 	//define ambient term:
 	static const int ambientTermType = 1;
 	float3 DirToSky = In.SkyLightDir;
-	float4 total_light = get_ambientTerm(ambientTermType, normal, DirToSky, sun_amount);
+	float4 total_light = get_ambientTerm(ambientTermType, normal, DirToSky, sun_amount, In.SunLightDir.xyz);
 	
 	float4 specColor = vSunColor * (vSpecularColor*0.1);
 	if(use_specularmap) {
