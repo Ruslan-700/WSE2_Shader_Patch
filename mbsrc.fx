@@ -356,6 +356,76 @@
 	//
 	// Off by default, so an engine that does not set it leaves the highlights alone.
 	bool bSpecularFresnel = false;
+	// The threshold the alpha test is about to cut at, as the shader sees it: zero to one,
+	// and zero when there is nothing to sharpen. The engine sends the reference it just put
+	// in D3DRS_ALPHAREF, so the crossing the sharpening keeps is the one that would have
+	// been cut anyway - the edge does not move, it only stops being a staircase.
+	//
+	// Zero also means "do not touch this draw". Alpha blending reads the same alpha as
+	// transparency, and sharpening it there would turn a soft edge into a cutout, so the
+	// engine sends zero whenever the material blends.
+	float fAlphaTestSharpen = 0.0f;
+	// Alpha to coverage is running for this draw, so the alpha a shader that cuts itself
+	// out writes is read as how much of the pixel it covers. Leaves and grass never go
+	// through the alpha test - they clip against a threshold of their own - so without
+	// this the engine has no reason to turn coverage on for them, and never did.
+	//
+	// The engine finds out which techniques want it by asking the effect whether they use
+	// this parameter. That is why it must be named and not inferred: a module with its own
+	// effect does not declare it, is answered no, and keeps the cutout it has always had.
+	bool bAlphaCoverage = false;
+#endif
+
+// Rescales the alpha around the threshold by its own gradient, so the transition is one
+// pixel wide wherever the mip chain has flattened it. The gradient is taken before the
+// test, because a derivative inside a branch is not defined; the branch is uniform and
+// costs a single comparison. Nothing happens at all when the engine sent nothing, which
+// is what an engine that predates this parameter sends.
+// How far the alpha must move across one pixel before this counts as the edge of a cutout
+// rather than as a gradient somebody painted. A leaf against the sky steps by half or more;
+// a soft fade drawn over tens of pixels moves by hundredths.
+//
+// Without this floor a flat area of middling alpha has no gradient at all, and the rescaling
+// sends it to one - which is exactly how a module that leans on alpha to coverage for soft
+// transparency gets its black squares back.
+#define SHARPEN_MIN_GRADIENT 0.25f
+
+#if defined(SHADER_MODEL_3)
+#define SHARPEN_ALPHA_TEST(a) { float alpha_gradient = fwidth(a); if (fAlphaTestSharpen > 0.0f && alpha_gradient > SHARPEN_MIN_GRADIENT) (a) = saturate(((a) - fAlphaTestSharpen) / alpha_gradient + 0.5f); }
+
+// How much of this pixel the cutout covers. Note what happens where the alpha is FLAT:
+// the gradient is nothing, the division runs away, and the answer saturates to a whole
+// pixel or to none. That is the opposite of the floor above and it is deliberate - it is
+// what guarantees that the inside of a leaf stays solid whatever alpha its texture holds
+// there, and that only the band where the alpha actually crosses the threshold comes back
+// partial. Coverage without it would make a trunk see through.
+float foliage_coverage(float alpha, float threshold)
+{
+	return saturate((alpha - threshold) / max(fwidth(alpha), 0.0001f) + 0.5f);
+}
+
+// The clip stays exactly where it was, and the coverage only softens pixels that were going
+// to be drawn anyway. Clipping on the coverage instead would let through texels whose alpha
+// is below the threshold, and those are the filler the format leaves behind.
+//
+// Then the colour is divided by the alpha, and that is the part without which none of this
+// works. These textures are DXT1: the alpha is one bit and the transparent texel returns
+// RGB (0,0,0) by definition, so bilinear filtering near an edge hands back leaf * a - the
+// colour arrives already multiplied by its own alpha. Drawn whole, as vanilla draws it, that
+// is a dark leaf edge and nobody minds. Drawn at a partial coverage it is black laid over
+// the background: the rim around every bush. The division undoes exactly the multiplication
+// the filtering did, and where the alpha is one it does nothing.
+//
+// Floored at a fifth so a texel that is genuinely dark rather than filtered cannot be
+// brightened more than fivefold.
+#define FOLIAGE_CUTOUT(c, t) clip((c).a - (t)); float foliage_cover = foliage_coverage((c).a, t); if (bAlphaCoverage) (c).rgb /= max((c).a, 0.2f);
+#define FOLIAGE_COVERAGE_OUT(a) if (bAlphaCoverage) (a) = foliage_cover;
+#else
+#define SHARPEN_ALPHA_TEST(a)
+// Shader model 2 keeps the clip it has always had, to the instruction, so the two builds
+// stay byte for byte the same where nothing else changed.
+#define FOLIAGE_CUTOUT(c, t) clip((c).a - (t));
+#define FOLIAGE_COVERAGE_OUT(a)
 #endif
 
 	static const float input_gamma = 2.2f;
@@ -1964,6 +2034,7 @@ PS_OUTPUT ps_main(VS_OUTPUT In, uniform const int PcfMode)
 	// gamma correct
 	OUTPUT_GAMMA(Output.RGBColor.rgb);
 	
+	SHARPEN_ALPHA_TEST(Output.RGBColor.a);
 	APPLY_FOG(Output.RGBColor.rgb, In.Fog);
 	return Output;
 }
@@ -3693,6 +3764,7 @@ PS_OUTPUT ps_main_standart_old_good( VS_OUTPUT_STANDART In, uniform const int Pc
 	OUTPUT_GAMMA(Output.RGBColor.rgb);	
 	Output.RGBColor.a = In.VertexColor.a * tex_col.a;
 
+	SHARPEN_ALPHA_TEST(Output.RGBColor.a);
 	APPLY_FOG(Output.RGBColor.rgb, In.Fog);
 	return Output;
 }
@@ -4901,7 +4973,7 @@ PS_OUTPUT ps_flora(VS_OUTPUT_FLORA In, uniform const int PcfMode)
 { 
 	PS_OUTPUT Output;
 	float4 tex_col = tex2D(MeshTextureSampler, In.Tex0);
-	clip(tex_col.a - 0.05f);
+	FOLIAGE_CUTOUT(tex_col, 0.05f);
 	
 	INPUT_TEX_GAMMA(tex_col.rgb);
 
@@ -4919,6 +4991,7 @@ PS_OUTPUT ps_flora(VS_OUTPUT_FLORA In, uniform const int PcfMode)
 	//Output.RGBColor = tex_col * In.Color;
 	OUTPUT_GAMMA(Output.RGBColor.rgb);
 	
+	FOLIAGE_COVERAGE_OUT(Output.RGBColor.a);
 	APPLY_FOG(Output.RGBColor.rgb, In.Fog);
 	return Output;
 }
@@ -4947,13 +5020,14 @@ PS_OUTPUT ps_flora_no_shadow(VS_OUTPUT_FLORA_NO_SHADOW In)
 { 
 	PS_OUTPUT Output;
 	float4 tex_col = tex2D(MeshTextureSampler, In.Tex0);
-	clip(tex_col.a - 0.05f);
+	FOLIAGE_CUTOUT(tex_col, 0.05f);
 	
 	INPUT_TEX_GAMMA(tex_col.rgb);
 
 	Output.RGBColor = tex_col * In.Color;
 	OUTPUT_GAMMA(Output.RGBColor.rgb);
 	
+	FOLIAGE_COVERAGE_OUT(Output.RGBColor.a);
 	APPLY_FOG(Output.RGBColor.rgb, In.Fog);
 	return Output;
 }
@@ -5001,7 +5075,7 @@ PS_OUTPUT ps_grass(VS_OUTPUT_FLORA In, uniform const int PcfMode)
 	float4 tex_col = tex2D(GrassTextureSampler, In.Tex0);
 	
 	//    clip(tex_col.a - 0.05f);
-	clip(tex_col.a - 0.1f);
+	FOLIAGE_CUTOUT(tex_col, 0.1f);
 	
 	INPUT_TEX_GAMMA(tex_col.rgb);
 
@@ -5019,6 +5093,7 @@ PS_OUTPUT ps_grass(VS_OUTPUT_FLORA In, uniform const int PcfMode)
 	//	Output.RGBColor = tex_col * In.Color;
 	OUTPUT_GAMMA(Output.RGBColor.rgb);
 	
+	FOLIAGE_COVERAGE_OUT(Output.RGBColor.a);
 	APPLY_FOG(Output.RGBColor.rgb, In.Fog);
 	return Output;
 }
@@ -5050,12 +5125,13 @@ PS_OUTPUT ps_grass_no_shadow(VS_OUTPUT_FLORA_NO_SHADOW In)
 	PS_OUTPUT Output;
 	float4 tex_col = tex2D(MeshTextureSampler, In.Tex0);
 	
-	clip(tex_col.a - 0.1f);
+	FOLIAGE_CUTOUT(tex_col, 0.1f);
 	
 	INPUT_TEX_GAMMA(tex_col.rgb);
 
 	Output.RGBColor = tex_col * In.Color;
 	OUTPUT_GAMMA(Output.RGBColor.rgb);
+	FOLIAGE_COVERAGE_OUT(Output.RGBColor.a);
 	APPLY_FOG(Output.RGBColor.rgb, In.Fog);
 	return Output;
 }
