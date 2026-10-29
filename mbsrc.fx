@@ -603,6 +603,35 @@ float point_light_window(float LD, float rangeSqInv)
 	return t * t;
 }
 
+#if defined (SHADER_MODEL_3)
+// One interior lamp, worked out per pixel. The direction arrives in tangent space, so the
+// normal map takes part in it - which matters more here than anywhere else, because these
+// techniques have no sun and no vertex lighting, and a lamp is the only thing that lights
+// the surface at all. The distance is recomputed from the interpolated vector instead of
+// being interpolated itself, so the bright spot of a torch a metre from a wall stays inside
+// the triangle it belongs to rather than sliding to a corner of it.
+//
+// k has to be a literal: a pixel shader cannot address constants relatively, and
+// iLightIndices is read here. Every call site passes one, and HLSL inlines.
+//
+// iLightPointCount is how many slots the engine really filled. The unfilled ones are padded
+// with the last index of the pool, which is a real lamp once a scene holds ten of them, so
+// the slots above the count have to be dropped rather than read.
+float3 interior_lamp(const int k, const float3 vec_to_light, const float3 normal,
+					 const bool clamp_atten)
+{
+	const int light_index = iLightIndices[k];
+	float LD = dot(vec_to_light, vec_to_light);
+	float3 L = normalize(vec_to_light);
+	float atten = clamp_atten ? saturate(1.0f / LD) : (1.0f / LD);
+	atten *= point_light_window(LD, vLightRangeSqInv[light_index]);
+	return (k < iLightPointCount)
+		? saturate(dot(normal, L)) * vLightDiffuse[light_index].rgb * atten
+		: 0;
+}
+#endif
+
+
 float4 calculate_point_lights_diffuse(const float3 vWorldPos, const float3 vWorldN, const bool face_like_NdotL, const bool exclude_0) 
 {
 	const int exclude_index = 0;
@@ -2665,10 +2694,16 @@ struct VS_OUTPUT_BUMP_DYNAMIC
 	float3 vec_to_light_1		: TEXCOORD2;
 	float3 vec_to_light_2		: TEXCOORD3;
 	#endif
-	//    float4 vec_to_light_3		: TEXCOORD4;
-	//    float4 vec_to_light_4		: TEXCOORD5;
-	//    float4 vec_to_light_5		: TEXCOORD6;
-	//    float4 vec_to_light_6		: TEXCOORD7;
+	// The four the author wrote and could not afford: three lamps was an instruction
+	// budget, not a design. Shader model 3 has the room, and these are the registers he
+	// reserved for them. Ten of ten input registers are in use after this, counting Fog,
+	// which is not a dedicated register under ps_3_0.
+	#if defined (SHADER_MODEL_3)
+	float3 vec_to_light_3		: TEXCOORD4;
+	float3 vec_to_light_4		: TEXCOORD5;
+	float3 vec_to_light_5		: TEXCOORD6;
+	float3 vec_to_light_6		: TEXCOORD7;
+	#endif
 	float  Fog					: FOG;
 };
 VS_OUTPUT_BUMP_DYNAMIC vs_main_bump_interior (float4 vPosition : POSITION, float3 vNormal : NORMAL, float2 tc : TEXCOORD0,  float3 vTangent : TANGENT, float3 vBinormal : BINORMAL, float4 vVertexColor : COLOR0)
@@ -2693,6 +2728,16 @@ VS_OUTPUT_BUMP_DYNAMIC vs_main_bump_interior (float4 vPosition : POSITION, float
 	Out.vec_to_light_1.xyz =  mul(TBNMatrix, point_to_light);
 	point_to_light = vLightPosDir[iLightIndices[2]]-vWorldPos.xyz;
 	Out.vec_to_light_2.xyz =  mul(TBNMatrix, point_to_light);
+	#if defined (SHADER_MODEL_3)
+	point_to_light = vLightPosDir[iLightIndices[3]]-vWorldPos.xyz;
+	Out.vec_to_light_3.xyz =  mul(TBNMatrix, point_to_light);
+	point_to_light = vLightPosDir[iLightIndices[4]]-vWorldPos.xyz;
+	Out.vec_to_light_4.xyz =  mul(TBNMatrix, point_to_light);
+	point_to_light = vLightPosDir[iLightIndices[5]]-vWorldPos.xyz;
+	Out.vec_to_light_5.xyz =  mul(TBNMatrix, point_to_light);
+	point_to_light = vLightPosDir[iLightIndices[6]]-vWorldPos.xyz;
+	Out.vec_to_light_6.xyz =  mul(TBNMatrix, point_to_light);
+	#endif
 	#endif
 	
    	Out.VertexColor = vVertexColor;
@@ -2718,6 +2763,15 @@ PS_OUTPUT ps_main_bump_interior( VS_OUTPUT_BUMP_DYNAMIC In)
  
 //	float3 abs_min_vec_to_light = float3(100000, 100000, 100000);
     
+	#if defined (SHADER_MODEL_3)
+	total_light.rgb += interior_lamp(0, In.vec_to_light_0.xyz, normal, false);
+	total_light.rgb += interior_lamp(1, In.vec_to_light_1.xyz, normal, false);
+	total_light.rgb += interior_lamp(2, In.vec_to_light_2.xyz, normal, false);
+	total_light.rgb += interior_lamp(3, In.vec_to_light_3.xyz, normal, false);
+	total_light.rgb += interior_lamp(4, In.vec_to_light_4.xyz, normal, false);
+	total_light.rgb += interior_lamp(5, In.vec_to_light_5.xyz, normal, false);
+	total_light.rgb += interior_lamp(6, In.vec_to_light_6.xyz, normal, false);
+	#else
 //	float LD = In.vec_to_light_0.w;
 	float LD = dot(In.vec_to_light_0.xyz,In.vec_to_light_0.xyz);
 	float3 L = normalize(In.vec_to_light_0.xyz);
@@ -2735,6 +2789,7 @@ PS_OUTPUT ps_main_bump_interior( VS_OUTPUT_BUMP_DYNAMIC In)
 	L = normalize(In.vec_to_light_2.xyz);
 	wNdotL = dot(normal, L);
 	total_light += saturate(wNdotL) * vLightDiffuse[iLightIndices[2]] /(LD);
+	#endif
 	#endif
 
 //	Output.RGBColor = saturate(total_light * 0.6f) * 1.66f;
@@ -2773,6 +2828,13 @@ struct VS_OUTPUT_BUMP_DYNAMIC_NEW
 	float3 vec_to_light_2		: TEXCOORD3;
 	#endif
 	float3 ViewDir				: TEXCOORD4;
+	// Three, not four: ViewDir has TEXCOORD4 in this variant. Ten of ten input registers
+	// are in use after this, counting Fog.
+	#if defined (SHADER_MODEL_3)
+	float3 vec_to_light_3		: TEXCOORD5;
+	float3 vec_to_light_4		: TEXCOORD6;
+	float3 vec_to_light_5		: TEXCOORD7;
+	#endif
 	
 	float  Fog					: FOG;
 };
@@ -2800,6 +2862,14 @@ VS_OUTPUT_BUMP_DYNAMIC_NEW vs_main_bump_interior_new (float4 vPosition : POSITIO
 	Out.vec_to_light_1.xyz =  mul(TBNMatrix, point_to_light);
 	point_to_light = vLightPosDir[iLightIndices[2]]-vWorldPos.xyz;
 	Out.vec_to_light_2.xyz =  mul(TBNMatrix, point_to_light);
+	#if defined (SHADER_MODEL_3)
+	point_to_light = vLightPosDir[iLightIndices[3]]-vWorldPos.xyz;
+	Out.vec_to_light_3.xyz =  mul(TBNMatrix, point_to_light);
+	point_to_light = vLightPosDir[iLightIndices[4]]-vWorldPos.xyz;
+	Out.vec_to_light_4.xyz =  mul(TBNMatrix, point_to_light);
+	point_to_light = vLightPosDir[iLightIndices[5]]-vWorldPos.xyz;
+	Out.vec_to_light_5.xyz =  mul(TBNMatrix, point_to_light);
+	#endif
 	#endif
 	
 	Out.VertexColor = vVertexColor;
@@ -2828,6 +2898,21 @@ PS_OUTPUT ps_main_bump_interior_new( VS_OUTPUT_BUMP_DYNAMIC_NEW In, uniform cons
 	float3 normal = 2.0f * tex2D(NormalTextureSampler, In.Tex0).rgb - 1.0f;
 	
 	
+	#if defined (SHADER_MODEL_3)
+	float3 L_0 = normalize(In.vec_to_light_0.xyz);
+	float LD_sq_0 = dot(In.vec_to_light_0.xyz, In.vec_to_light_0.xyz);
+	float LD_0 = saturate(1.0f / LD_sq_0) * point_light_window(LD_sq_0, vLightRangeSqInv[iLightIndices[0]]);
+	// Slot 0 keeps its own copy rather than going through interior_lamp, because the
+	// specular below reads L_0 and LD_0, and carrying the window inside LD_0 gives the
+	// highlight the same falloff as the diffuse. It is also the one slot that needs no
+	// count test: nothing reaches this shader with no lamp in range at all.
+	total_light.rgb += saturate(dot(normal, L_0)) * vLightDiffuse[iLightIndices[0]].rgb * LD_0;
+	total_light.rgb += interior_lamp(1, In.vec_to_light_1.xyz, normal, true);
+	total_light.rgb += interior_lamp(2, In.vec_to_light_2.xyz, normal, true);
+	total_light.rgb += interior_lamp(3, In.vec_to_light_3.xyz, normal, true);
+	total_light.rgb += interior_lamp(4, In.vec_to_light_4.xyz, normal, true);
+	total_light.rgb += interior_lamp(5, In.vec_to_light_5.xyz, normal, true);
+	#else
 	//	float LD = In.vec_to_light_0.w;
 	float LD_0 = saturate(1.0f / dot(In.vec_to_light_0.xyz,In.vec_to_light_0.xyz));
 	float3 L_0 = normalize(In.vec_to_light_0.xyz);
@@ -2845,6 +2930,7 @@ PS_OUTPUT ps_main_bump_interior_new( VS_OUTPUT_BUMP_DYNAMIC_NEW In, uniform cons
 	float3 L_2 = normalize(In.vec_to_light_2.xyz);
 	float wNdotL_2 = dot(normal, L_2);
 	total_light += saturate(wNdotL_2) * vLightDiffuse[ iLightIndices[2] ] * (LD_2);
+	#endif
 	#endif
 	
 	//	Output.RGBColor = saturate(total_light * 0.6f) * 1.66f;
