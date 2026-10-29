@@ -321,6 +321,19 @@
 	// same way grass_detail's is - an engine that knows nothing of this parameter leaves it
 	// false and the shader behaves exactly as it always did.
 	bool bSoftShadows = false;
+	// How far that patch reaches, in texels, per axis. The engine works it out from
+	// the size of the shadow map box in metres and the resolution the player picked,
+	// so the blur is a width on the ground instead of a width in the map: a generated
+	// battle map covers up to 1023 m in the same texels a handmade scene spends on 200,
+	// and the same three texels are 29 cm on one and 3.5 m on the other. Per axis,
+	// because the box is fitted to the scene and is rarely square.
+	//
+	// Two, two is what the shader did before anyone sent anything, so an engine that
+	// does not know this parameter leaves the old kernel exactly as it was. Both paths
+	// below fall back to their plain lookup as it goes down - the NVIDIA one at zero,
+	// where all nine taps land on the same spot, the hand filter at one, where its
+	// outer weights reach zero and what is left is the bilinear stamp.
+	float2 vShadowMapSoftTexels = float2(2.0f, 2.0f);
 #endif
 
 	static const float input_gamma = 2.2f;
@@ -462,15 +475,16 @@ float GetSunAmount(uniform const int PcfMode, float4 ShadowTexCoord, float2 Shad
 		{
 			// A tap here is already a hardware 2x2 comparison, so nine of them spaced two
 			// texels apart tile a 6x6 footprint with neither gaps nor overlap: three times
-			// the width of the single tap below, for nine times its fetches. The width is
-			// counted in texels, so it follows the shadow map resolution the player picked
-			// and the blur stays the same fraction of the map at every setting.
+			// the width of the single tap below, for nine times its fetches. Two texels is
+			// also the widest spacing that tiles - beyond it the taps leave gaps, and the
+			// gradient starts to show steps - so the engine only ever asks for less, which
+			// overlaps them and narrows the footprint smoothly down to a single tap.
 			sun_amount = 0.0f;
 
 			[unroll] for (int y = -1; y <= 1; ++y)
 			{
 				[unroll] for (int x = -1; x <= 1; ++x)
-					sun_amount += tex2Dproj(ShadowmapTextureSampler, ShadowTexCoord + float4(float2(x, y) * (2.0f * fShadowMapNextPixel), 0.0f, 0.0f)).r;
+					sun_amount += tex2Dproj(ShadowmapTextureSampler, ShadowTexCoord + float4(float2(x, y) * vShadowMapSoftTexels * fShadowMapNextPixel, 0.0f, 0.0f)).r;
 			}
 
 			sun_amount *= 1.0f / 9.0f;
@@ -486,14 +500,22 @@ float GetSunAmount(uniform const int PcfMode, float4 ShadowTexCoord, float2 Shad
 #if defined (SHADER_MODEL_3)
 		if (bSoftShadows)
 		{
-			// The same thing where the comparison is done by hand: a triangle filter
-			// reaching two texels to each side, taken on the very texel grid the stamp
-			// below lands on. Its reach has to be a whole number of texels or the weights
-			// would not add up to the same total at every sub-texel position, and a surface
-			// would pulse as the camera slid across it - one texel is the bilerp below,
-			// two is this, and there is nothing in between.
-			float4 wx = float4(1.0f - lerps.x, 2.0f - lerps.x, 1.0f + lerps.x, lerps.x);
-			float4 wy = float4(1.0f - lerps.y, 2.0f - lerps.y, 1.0f + lerps.y, lerps.y);
+			// The same thing where the comparison is done by hand: a triangle filter whose
+			// reach the engine gives in texels, taken on the very texel grid the stamp
+			// below lands on. The four taps cover a reach of two, and at a reach of one the
+			// outer two weights are zero and the inner two are the bilinear stamp itself,
+			// so the whole range from soft to plain is one continuous dial.
+			//
+			// Normalised by the weights that were actually used rather than by a constant.
+			// That is what lets the reach be a fraction of a texel: at anything but a whole
+			// number the total varies with the sub-texel position, and a constant divisor
+			// would make a surface pulse as the camera slid across it. It also corrects the
+			// divisor, which was wrong: a reach of two sums to four per axis, not two, so
+			// the shadow came out four times too light wherever this path runs - that is,
+			// on hardware without depth textures, never on the NVIDIA path above.
+			float4 taps = float4(-1.0f, 0.0f, 1.0f, 2.0f);
+			float4 wx = max(0.0f, vShadowMapSoftTexels.x - abs(taps - lerps.x));
+			float4 wy = max(0.0f, vShadowMapSoftTexels.y - abs(taps - lerps.y));
 
 			sun_amount = 0.0f;
 
@@ -506,7 +528,7 @@ float GetSunAmount(uniform const int PcfMode, float4 ShadowTexCoord, float2 Shad
 				}
 			}
 
-			sun_amount *= 1.0f / 4.0f;		//each axis of weights sums to two, whatever the phase
+			sun_amount /= dot(wx, 1.0f) * dot(wy, 1.0f);
 		}
 		else
 		{
