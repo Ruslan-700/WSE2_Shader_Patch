@@ -268,6 +268,31 @@
 ////////////////////////////////////////
 #ifdef PER_SCENE_CONSTANTS
 	float fFogDensity = 0.05f;
+	// Here rather than among the shader model 3 parameters, and deliberately - the same
+	// reason the height fog sits here. This is reached through a script operation, and an
+	// operation that silently does nothing for a player on model 2 is a trap rather than a
+	// limit. Measured before moving it: the water vertex shader goes 68 to 111 slots of
+	// 256 at model 2, and the worst one in the effect stays at 208, since the ceiling is
+	// set by the skinning shader and not by the water.
+	// Named for WSE2 rather than plainly, and that is not tidiness: Viking Conquest
+	// declares a vWaveInfo of its own and drives it from its module system through
+	// set_shader_param_float4. A module effect always wins the lookup, so a plain name
+	// here would have had the engine write over their control of the sea every frame.
+	// Waves on water. xy: the height of each of the two travelling sines, in world units.
+	// zw: their spatial frequency, one over the wavelength times two pi. All zeroes means
+	// still water, which is what an engine that does not know this parameter sends.
+	float4 vWse2WaveInfo = {0.0f, 0.0f, 0.0f, 0.0f};
+	// xy: how fast each of the two sines advances in phase, already worked out by the
+	// engine from the wavelength the way water does it. z: one over the distance at which
+	// the wave is gone, so the shader multiplies rather than divides.
+	//
+	// That falloff is not decoration. A wave only reads where the mesh has vertices to
+	// carry it: the scene water follows the terrain grid at about two metres a cell and
+	// carries it well, while the outer terrain water is twenty five face corners across
+	// the whole border and could only alias. The second lies beyond a hundred metres, so
+	// fading with distance keeps the wave where the geometry can hold it - which is why
+	// retail annotated its own falloff "no wave after 100 meters".
+	float4 vWse2WaveMotion = {0.0f, 0.0f, 0.0f, 0.0f};
 	// Height fog. x: the height the air starts thickening below, in world units. y: one over
 	// the distance it takes to thicken, so the shader multiplies rather than divides. z: how
 	// much thicker it gets at the bottom. w: zero when the scene wants none, and zero for a
@@ -1591,6 +1616,26 @@ VS_OUTPUT_WATER vs_main_water(float4 vPosition : POSITION, float3 vNormal : NORM
 {
 	VS_OUTPUT_WATER Out = (VS_OUTPUT_WATER) 0;
 
+	// Two travelling sines crossed at right angles, summed rather than multiplied: a
+	// product has nodes where the water goes flat, and a sum does not. The phase comes
+	// from the world position so neighbouring water meshes agree along their seam, and
+	// the height goes into object z - the same thing for every water surface the engine
+	// builds, all of which are horizontal.
+	float3 vWaveWorld = (float3)mul(matWorld, vPosition);
+	float wave_fade = 1.0f - saturate(length(vCameraPos.xyz - vWaveWorld) * vWse2WaveMotion.z);
+	float2 wave_sin, wave_cos;
+
+	sincos(vWaveWorld.xy * vWse2WaveInfo.zw + time_var * vWse2WaveMotion.xy, wave_sin, wave_cos);
+
+	vPosition.z += dot(vWse2WaveInfo.xy, wave_sin) * wave_fade;
+
+	// And the slope, which is that sum differentiated. Viking Conquest moves the vertices
+	// and leaves the normal pointing straight up, so its water changes shape without
+	// changing how it catches the light - the wave is in the silhouette only. One cosine
+	// each, already in hand from the sincos above, makes the surface tilt as well.
+	vNormal.xy -= vWse2WaveInfo.xy * vWse2WaveInfo.zw * wave_cos * wave_fade;
+	vNormal = normalize(vNormal);
+
 	Out.Pos = mul(matWorldViewProj, vPosition);
 	//!Out.Pos = mul(matViewProj, vPosition);
 	
@@ -1604,6 +1649,13 @@ VS_OUTPUT_WATER vs_main_water(float4 vPosition : POSITION, float3 vNormal : NORM
 	float3 vWorld_tangent  = normalize(mul((float3x3)matWorld, vTangent)); //normal in world space
 	
 	float3 P = mul(matWorldView, vPosition); //position in view space
+
+	// The tangent and binormal came from the mesh and still lie in the old, flat plane, so
+	// once the normal tilts the three stop being square to each other and everything read
+	// through them - fresnel, the sun glint, the reflection offset - is skewed by the same
+	// amount. Two instructions put the frame back.
+	vWorld_tangent = normalize(vWorld_tangent - vWorldN * dot(vWorld_tangent, vWorldN));
+	vWorld_binormal = cross(vWorldN, vWorld_tangent);
 
 	float3x3 TBNMatrix = float3x3(vWorld_tangent, vWorld_binormal, vWorldN); 
 
