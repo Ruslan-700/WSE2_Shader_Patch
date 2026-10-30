@@ -268,6 +268,17 @@
 ////////////////////////////////////////
 #ifdef PER_SCENE_CONSTANTS
 	float fFogDensity = 0.05f;
+	// Here rather than among the shader model 3 parameters, and for the reason the
+	// height fog and the waves sit here: this is reached from a script operation, and
+	// an operation that silently does nothing for a player on model 2 is a trap
+	// rather than a limit. Measured first - the flora vertex shaders reach 58 to 72
+	// slots of 256 at model 2, and the worst one in the effect stays at 208.
+	// Wind on vegetation. xy: how far a fully weighted vertex travels, in world units,
+	// along each axis. z: the spatial frequency of the gust pattern, so that neighbouring
+	// plants lean together rather than each on its own. w: how fast that pattern moves.
+	//
+	// Zero in xy is still air, which is what an engine that does not know this sends.
+	float4 vWse2FloraWind = {0.0f, 0.0f, 0.0f, 0.0f};
 	// Here rather than among the shader model 3 parameters, and deliberately - the same
 	// reason the height fog sits here. This is reached through a script operation, and an
 	// operation that silently does nothing for a player on model 2 is a trap rather than a
@@ -711,6 +722,20 @@ float get_fog_amount(float d)
 	//   return saturate((fFogEnd - d) / (fFogEnd - fFogStart));
 	return 1.0f / exp2(d * fFogDensity);
 	//return 1.0f / exp ((d * fFogDensity) * (d * fFogDensity));
+}
+
+// How far this vertex is blown. The weight comes in on COLOR1 and is baked by the engine
+// when it merges the plants into a collection mesh: zero at the base, one at the top of
+// that plant, so the stem stays planted and only what is above it travels.
+//
+// The phase is taken from the world position, so a gust crosses a field rather than every
+// plant swaying in step; and the second axis runs at half the rate and half the distance,
+// which turns a straight shake into a lean and a recover.
+float3 calc_flora_wind(float2 world_xy, float weight)
+{
+	float2 phase = world_xy * vWse2FloraWind.z + time_var * vWse2FloraWind.w;
+
+	return float3(vWse2FloraWind.xy * float2(sin(phase.x), cos(phase.y * 0.5f)), 0.0f) * weight;
 }
 
 float get_fog_amount_new(float d, float wz)
@@ -5054,9 +5079,13 @@ struct VS_OUTPUT_FLORA_NO_SHADOW
 	float  Fog				    : FOG;
 };
 
-VS_OUTPUT_FLORA vs_flora(uniform const int PcfMode, float4 vPosition : POSITION, float4 vColor : COLOR0, float2 tc : TEXCOORD0)
+VS_OUTPUT_FLORA vs_flora(uniform const int PcfMode, float4 vPosition : POSITION, float4 vColor : COLOR0, float2 tc : TEXCOORD0
+	, float4 vWindWeight : COLOR1
+	)
 {
 	INITIALIZE_OUTPUT(VS_OUTPUT_FLORA, Out);
+
+	vPosition.xyz += calc_flora_wind(((float3)mul(matWorld, vPosition)).xy, vWindWeight.a);
 
 	Out.Pos = mul(matWorldViewProj, vPosition);
 	float4 vWorldPos = (float4)mul(matWorld,vPosition);
@@ -5160,9 +5189,13 @@ PS_OUTPUT ps_flora(VS_OUTPUT_FLORA In, uniform const int PcfMode)
 	return Output;
 }
 
-VS_OUTPUT_FLORA_NO_SHADOW vs_flora_no_shadow(float4 vPosition : POSITION, float4 vColor : COLOR0, float2 tc : TEXCOORD0)
+VS_OUTPUT_FLORA_NO_SHADOW vs_flora_no_shadow(float4 vPosition : POSITION, float4 vColor : COLOR0, float2 tc : TEXCOORD0
+	, float4 vWindWeight : COLOR1
+	)
 {
 	INITIALIZE_OUTPUT(VS_OUTPUT_FLORA_NO_SHADOW, Out);
+
+	vPosition.xyz += calc_flora_wind(((float3)mul(matWorld, vPosition)).xy, vWindWeight.a);
 
 	Out.Pos = mul(matWorldViewProj, vPosition);
 	float4 vWorldPos = (float4)mul(matWorld,vPosition);
@@ -5196,9 +5229,13 @@ PS_OUTPUT ps_flora_no_shadow(VS_OUTPUT_FLORA_NO_SHADOW In)
 	return Output;
 }
 
-VS_OUTPUT_FLORA vs_grass(uniform const int PcfMode, float4 vPosition : POSITION, float4 vColor : COLOR0, float2 tc : TEXCOORD0)
+VS_OUTPUT_FLORA vs_grass(uniform const int PcfMode, float4 vPosition : POSITION, float4 vColor : COLOR0, float2 tc : TEXCOORD0
+	, float4 vWindWeight : COLOR1
+	)
 {
 	INITIALIZE_OUTPUT(VS_OUTPUT_FLORA, Out);
+
+	vPosition.xyz += calc_flora_wind(((float3)mul(matWorld, vPosition)).xy, vWindWeight.a);
 
 	Out.Pos = mul(matWorldViewProj, vPosition);
 	float4 vWorldPos = (float4)mul(matWorld,vPosition);
@@ -5262,9 +5299,13 @@ PS_OUTPUT ps_grass(VS_OUTPUT_FLORA In, uniform const int PcfMode)
 	return Output;
 }
 
-VS_OUTPUT_FLORA_NO_SHADOW vs_grass_no_shadow(float4 vPosition : POSITION, float4 vColor : COLOR0, float2 tc : TEXCOORD0)
+VS_OUTPUT_FLORA_NO_SHADOW vs_grass_no_shadow(float4 vPosition : POSITION, float4 vColor : COLOR0, float2 tc : TEXCOORD0
+	, float4 vWindWeight : COLOR1
+	)
 {
 	INITIALIZE_OUTPUT(VS_OUTPUT_FLORA_NO_SHADOW, Out);
+
+	vPosition.xyz += calc_flora_wind(((float3)mul(matWorld, vPosition)).xy, vWindWeight.a);
 
 	Out.Pos = mul(matWorldViewProj, vPosition);
 	float4 vWorldPos = (float4)mul(matWorld,vPosition);
