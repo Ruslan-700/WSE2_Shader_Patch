@@ -373,6 +373,11 @@
 	//
 	// All zeroes means off, which is what an engine that does not know this parameter sends.
 	float4 vHeightFog = {0.0f, 0.0f, 0.0f, 0.0f};
+	// One where this draw's colour arrives multiplied by its own alpha and the division
+	// below should undo it, zero where it does not. That is a question about the texture
+	// format: DXT1 puts black under the transparency by definition, DXT5 keeps its alpha
+	// apart from a colour nobody zeroes. The engine answers it; zero is the safe default.
+	float fUnpremultiply = 0.0f;
 	// Alpha to coverage is running for this draw, so the alpha a shader that cuts itself
 	// out writes is read as how much of the pixel it covers. Leaves and grass never go
 	// through the alpha test - they clip against a threshold of their own - so without
@@ -435,7 +440,7 @@ float foliage_coverage(float alpha, float threshold)
 // threshold of 0.05 a genuine alpha of 0.06 is multiplied twenty times, and whole bushes
 // come out glowing white while their neighbours stay normal, the premise holding for one
 // texture and not another.
-#define FOLIAGE_CUTOUT(c, t) clip((c).a - (t)); float foliage_cover = foliage_coverage((c).a, t); if (bAlphaCoverage) (c).rgb /= max((c).a, 0.2f);
+#define FOLIAGE_CUTOUT(c, t) clip((c).a - (t)); float foliage_cover = foliage_coverage((c).a, t); if (bAlphaCoverage) (c).rgb /= lerp(1.0f, max((c).a, 0.2f), fUnpremultiply);
 #define FOLIAGE_COVERAGE_OUT(a) if (bAlphaCoverage) (a) = foliage_cover;
 #else
 #define SHARPEN_ALPHA_TEST(a)
