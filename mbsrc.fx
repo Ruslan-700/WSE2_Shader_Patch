@@ -1574,6 +1574,18 @@ struct VS_OUTPUT_WATER
 	
 	float4 projCoord 	: TEXCOORD5;
 	float  Depth    	: TEXCOORD6; 
+#if defined(SHADER_MODEL_3)
+	// The way to the camera in tangent space, and deliberately not normalised. CameraDir
+	// above is normalised first and interpolated after, which is accurate only while the
+	// vertices are close together; the outer terrain's water is 25 face corners across the
+	// whole border, hundreds of metres to a quad, and between them that direction is wrong
+	// by degrees. Smooth terms shrug it off. A lobe two degrees wide has nowhere to land.
+	//
+	// Tangent space is constant across flat water, so this offset is linear in the vertex
+	// position and interpolates exactly. Normalising it per pixel gives the true direction
+	// at every pixel rather than at every vertex.
+	float3 ViewOffset	: TEXCOORD7;
+#endif
 };
 VS_OUTPUT_WATER vs_main_water(float4 vPosition : POSITION, float3 vNormal : NORMAL, float4 vColor : COLOR, float2 tc : TEXCOORD0,  float3 vTangent : TANGENT, float3 vBinormal : BINORMAL)
 {
@@ -1596,6 +1608,9 @@ VS_OUTPUT_WATER vs_main_water(float4 vPosition : POSITION, float3 vNormal : NORM
 	float3x3 TBNMatrix = float3x3(vWorld_tangent, vWorld_binormal, vWorldN); 
 
 	Out.CameraDir = mul(TBNMatrix, point_to_camera_normal);
+#if defined(SHADER_MODEL_3)
+	Out.ViewOffset = mul(TBNMatrix, vCameraPos - vWorldPos);
+#endif
 
 	Out.Tex0 = tc + texture_offset.xy;
 
@@ -1802,7 +1817,9 @@ PS_OUTPUT ps_main_water( VS_OUTPUT_WATER In, uniform const bool use_high, unifor
 	// engine makes black indoors and dark at night, so the term puts itself out.
 	if (bWaterSunGlint)
 	{
-		float3 half_vector = normalize(In.LightDir_Alpha.xyz + vView);
+		// The exact direction, not the one interpolated from the vertices - see ViewOffset.
+		float3 exact_view = normalize(In.ViewOffset);
+		float3 half_vector = normalize(In.LightDir_Alpha.xyz + exact_view);
 		float3 glint = In.LightDif.rgb
 			* (pow(saturate(dot(normal, half_vector)), WATER_GLINT_POWER) * fresnel);
 
