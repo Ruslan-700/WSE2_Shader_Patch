@@ -365,6 +365,14 @@
 	// transparency, and sharpening it there would turn a soft edge into a cutout, so the
 	// engine sends zero whenever the material blends.
 	float fAlphaTestSharpen = 0.0f;
+	// Height fog. x: the height the air starts thickening below, in world units. y: one over
+	// the distance it takes to thicken, so the shader multiplies rather than divides. z: how
+	// much thicker it gets at the bottom. w: zero when the setting is off, and zero for a
+	// caller that must not have it at all - the world map, whose heights are single digit
+	// map units and would be swamped by any threshold meant for a scene in metres.
+	//
+	// All zeroes means off, which is what an engine that does not know this parameter sends.
+	float4 vHeightFog = {0.0f, 0.0f, 0.0f, 0.0f};
 	// Alpha to coverage is running for this draw, so the alpha a shader that cuts itself
 	// out writes is read as how much of the pixel it covers. Leaves and grass never go
 	// through the alpha test - they clip against a threshold of their own - so without
@@ -418,6 +426,15 @@ float foliage_coverage(float alpha, float threshold)
 //
 // Floored at a fifth so a texel that is genuinely dark rather than filtered cannot be
 // brightened more than fivefold.
+//
+// THIS FLOOR IS NOT A GUARD AGAINST DIVIDING BY ZERO, so do not lower it to the clip
+// threshold on the grounds that the clip already excludes everything smaller. That was
+// tried. What the floor bounds is how far we are willing to ASSUME a dark texel is dark
+// because filtering mixed the format's black into it, rather than because it was painted
+// that way - the premise rgb = leaf * a holds at a filtered edge and nowhere else. At a
+// threshold of 0.05 a genuine alpha of 0.06 is multiplied twenty times, and whole bushes
+// come out glowing white while their neighbours stay normal, the premise holding for one
+// texture and not another.
 #define FOLIAGE_CUTOUT(c, t) clip((c).a - (t)); float foliage_cover = foliage_coverage((c).a, t); if (bAlphaCoverage) (c).rgb /= max((c).a, 0.2f);
 #define FOLIAGE_COVERAGE_OUT(a) if (bAlphaCoverage) (a) = foliage_cover;
 #else
@@ -652,8 +669,26 @@ float get_fog_amount(float d)
 
 float get_fog_amount_new(float d, float wz)
 {
-	//you can implement world.z based algorithms here
+#if defined(SHADER_MODEL_3)
+	// Air is thicker lower down, so mist pools in the hollows while the hilltops stand clear.
+	// Below the base the exponent is clamped at zero, so the thickening stops growing rather
+	// than running away underground.
+	float below = exp2(-max(wz - vHeightFog.x, 0.0f) * vHeightFog.y);
+
+	// THE MULTIPLIER CAN NEVER GO BELOW ONE, and that is the whole compatibility argument -
+	// a property of the expression rather than a setting that could be tuned wrong. A module
+	// that asks for thick fog to limit visibility gets air at least as thick everywhere as it
+	// asked for, and thicker only down in the hollows; nothing anywhere becomes clearer than
+	// it was. Do not "simplify" this into a lerp that can dip under one.
+	float thicker = 1.0f + vHeightFog.z * vHeightFog.w * below;
+
+	// Folded into the distance because the fog is exp2(-d * density): scaling d by the
+	// multiplier is exactly scaling the density by it, and costs one instruction instead of
+	// a second exp2.
+	return get_fog_amount(d * thicker);
+#else
 	return get_fog_amount(d);
+#endif
 }
 
 ////////////////////////////////////////
