@@ -268,6 +268,20 @@
 ////////////////////////////////////////
 #ifdef PER_SCENE_CONSTANTS
 	float fFogDensity = 0.05f;
+	// Height fog. x: the height the air starts thickening below, in world units. y: one over
+	// the distance it takes to thicken, so the shader multiplies rather than divides. z: how
+	// much thicker it gets at the bottom. w: zero when the scene wants none, and zero for a
+	// caller that must not have it at all - the world map, whose heights are single digit
+	// map units and would be swamped by any threshold meant for a scene in metres.
+	//
+	// Here rather than among the shader model 3 parameters, and deliberately: this one is
+	// reached through a script operation. Every other addition is a quality setting, and a
+	// player on model 2 - a card that cannot do better, or an ini that says so - simply
+	// goes without it. A module calling an operation gets no such reading: it would do
+	// nothing at all there, with nothing to say why. That is a trap, not a limit.
+	//
+	// All zeroes means off, which is what an engine that does not know this parameter sends.
+	float4 vHeightFog = {0.0f, 0.0f, 0.0f, 0.0f};
 	// Only shader model 3 blends fog itself and so only it declares the colour; leaving
 	// the parameter out of the shader model 2 effect keeps that build byte for byte the
 	// one published before any of this, and leaves the engine a NULL handle to read as
@@ -365,14 +379,6 @@
 	// transparency, and sharpening it there would turn a soft edge into a cutout, so the
 	// engine sends zero whenever the material blends.
 	float fAlphaTestSharpen = 0.0f;
-	// Height fog. x: the height the air starts thickening below, in world units. y: one over
-	// the distance it takes to thicken, so the shader multiplies rather than divides. z: how
-	// much thicker it gets at the bottom. w: zero when the setting is off, and zero for a
-	// caller that must not have it at all - the world map, whose heights are single digit
-	// map units and would be swamped by any threshold meant for a scene in metres.
-	//
-	// All zeroes means off, which is what an engine that does not know this parameter sends.
-	float4 vHeightFog = {0.0f, 0.0f, 0.0f, 0.0f};
 	// One where this draw's colour arrives multiplied by its own alpha and the division
 	// below should undo it, zero where it does not. That is a question about the texture
 	// format: DXT1 puts black under the transparency by definition, DXT5 keeps its alpha
@@ -674,7 +680,6 @@ float get_fog_amount(float d)
 
 float get_fog_amount_new(float d, float wz)
 {
-#if defined(SHADER_MODEL_3)
 	// Air is thicker lower down, so mist pools in the hollows while the hilltops stand clear.
 	// Below the base the exponent is clamped at zero, so the thickening stops growing rather
 	// than running away underground.
@@ -691,9 +696,6 @@ float get_fog_amount_new(float d, float wz)
 	// multiplier is exactly scaling the density by it, and costs one instruction instead of
 	// a second exp2.
 	return get_fog_amount(d * thicker);
-#else
-	return get_fog_amount(d);
-#endif
 }
 
 ////////////////////////////////////////
