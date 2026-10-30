@@ -370,6 +370,16 @@
 	//
 	// Off by default, so an engine that does not set it leaves the highlights alone.
 	bool bSpecularFresnel = false;
+	// The sun's own reflection on water. Without it the only sun on a lake is the one
+	// percent diffuse term, so an evening sea is lit by the sky and by nothing else, and
+	// the one thing everybody has watched water do is missing.
+	//
+	// Off by default, so an engine that does not set it leaves the water alone.
+	bool bWaterSunGlint = false;
+	// Draws the glint on its own, water black underneath, for setting the exponent by eye.
+	// A sunset cannot be read without it: the water already mirrors a bright sky and the
+	// warm path looks much the same whether the term is there or not.
+	bool bWaterSunGlintDebug = false;
 	// The threshold the alpha test is about to cut at, as the shader sees it: zero to one,
 	// and zero when there is nothing to sharpen. The engine sends the reference it just put
 	// in D3DRS_ALPHAREF, so the crossing the sharpening keeps is the one that would have
@@ -1613,6 +1623,12 @@ VS_OUTPUT_WATER vs_main_water(float4 vPosition : POSITION, float3 vNormal : NORM
 	
 	return Out;
 }
+// How tight the sun's highlight on water is. Large is a hard disc on glass, small is a
+// broad sheen; what makes it read as water is that the normal map breaks the lobe into
+// a scattered path of sparks rather than one spot. 100 is the author's own figure from
+// the line this was written from, and it was chosen against these same normal maps.
+static const float WATER_GLINT_POWER = 100.0f;
+
 PS_OUTPUT ps_main_water( VS_OUTPUT_WATER In, uniform const bool use_high, uniform const bool apply_depth, uniform const bool mud_factor )
 { 
 	PS_OUTPUT Output;
@@ -1763,9 +1779,46 @@ PS_OUTPUT ps_main_water( VS_OUTPUT_WATER In, uniform const bool use_high, unifor
 	}
 
 	
-	//float3 H = normalize(In.LightDir + In.CameraDir); //half vector
-	//float4 ColorSpec = fresnel * tex * pow(saturate(dot(H, normalize(normal + float3(normal.xy,0)) )), 100.0f) * In.LightDif;
-	//Output.RGBColor.rgb += ColorSpec.rgb;
+#if defined(SHADER_MODEL_3)
+	// The sun on the water, written from the term the author left commented out just here.
+	// Nothing had to be carried in for it: In.LightDir_Alpha.xyz is already the sun in
+	// tangent space, In.LightDif is already its colour times the vertex colour, and vView
+	// and the rippled normal were computed for the fresnel a few lines up.
+	//
+	// Two departures from that commented line. It multiplied the highlight by tex, the
+	// reflection of the scene, which tints the sun with whatever happens to be mirrored
+	// there; the sun reflects as the sun. And it widened the normal by hand with
+	// normalize(normal + float3(normal.xy, 0)), which is a way to spread the lobe - the
+	// exponent says that more honestly.
+	//
+	// No strength of its own, and that is the point rather than an omission. Water
+	// reflects about two percent head on and all of it at a grazing angle, which is
+	// exactly what the fresnel above already computes, so the brightness is sun colour
+	// times lobe times fresnel and there is no number left to pick wrongly. Looking down
+	// into a lake the glint is faint; looking along it into a low sun it is as bright as
+	// the sun, which is what it looks like.
+	//
+	// It needs no night or indoor case either: In.LightDif carries vSunColor, which the
+	// engine makes black indoors and dark at night, so the term puts itself out.
+	if (bWaterSunGlint)
+	{
+		float3 half_vector = normalize(In.LightDir_Alpha.xyz + vView);
+		float3 glint = In.LightDif.rgb
+			* (pow(saturate(dot(normal, half_vector)), WATER_GLINT_POWER) * fresnel);
+
+		if (bWaterSunGlintDebug)
+		{
+			// Opaque, or the blend would hand back the scene behind the water and the
+			// question would be just as open as before.
+			Output.RGBColor.rgb = glint;
+			Output.RGBColor.a = 1.0f;
+		}
+		else
+		{
+			Output.RGBColor.rgb += glint;
+		}
+	}
+#endif
 			
 	OUTPUT_GAMMA(Output.RGBColor.rgb);
 	Output.RGBColor.a = saturate(Output.RGBColor.a);
