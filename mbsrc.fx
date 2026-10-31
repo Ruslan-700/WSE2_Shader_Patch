@@ -72,6 +72,16 @@
 // the sun gets. A quarter of the material power, and uniform only arithmetic, so the
 // multiply lands in the preshader rather than in the pixel.
 #define SKY_SPECULAR_POWER_SCALE	0.25f
+// How much of the sun a leaf passes through itself. Higher than it looks because it
+// stands beside the flat 0.34 the foliage already gets, and because this is the one
+// moment a tree stops being a silhouette.
+#define FLORA_TRANSLUCENCY		0.5f
+// How tightly it is confined to looking at the sun. A leaf scatters broadly, so this
+// is low by the standards of a highlight - the whole crown should warm, not a spot.
+#define FLORA_TRANSLUCENCY_POWER	4.0f
+// Crown against underside. Centred on one, so the average brightness of a forest is
+// unchanged: the top gains exactly what the bottom loses.
+#define FLORA_CANOPY_CONTRAST		0.35f
 
 #define PCF_NONE					0
 #define PCF_DEFAULT					1
@@ -439,6 +449,14 @@
 	// taken from one spot is not possible - the key is read at startup and a restart
 	// moves the camera.
 	bool bStaticMeshPointLightsDebug = false;
+	// Light through a leaf, and light down a plant. No flora vertex shader declares a
+	// normal, so a tree here is lit the same from every side and at every hour, and the
+	// author's attempt at it is a flat six per cent of the sun. Neither term needs a
+	// normal: one asks where the eye is relative to the sun, the other reads the height
+	// weight the engine bakes for the wind.
+	//
+	// Off by default, so an engine that does not set it leaves the foliage flat.
+	bool bFloraDirectionalLight = false;
 	// The sun's own reflection on water. Without it the only sun on a lake is the one
 	// percent diffuse term, so an evening sea is lit by the sky and by nothing else, and
 	// the one thing everybody has watched water do is missing.
@@ -764,6 +782,19 @@ float get_fog_amount(float d)
 // The phase is taken from the world position, so a gust crosses a field rather than every
 // plant swaying in step; and the second axis runs at half the rate and half the distance,
 // which turns a straight shake into a lean and a recover.
+#if defined (SHADER_MODEL_3)
+// The sun seen through the leaf. vSunDir points the way the light travels, so the eye
+// lies along it when the sun is directly behind the crown and the dot is one; walk
+// round the tree and it falls away. No normal is needed and none exists here.
+float3 flora_translucency(const float3 vWorldPos)
+{
+	float3 viewDir = normalize(vCameraPos.xyz - vWorldPos);
+
+	return vSunColor.rgb * (FLORA_TRANSLUCENCY
+		* pow(saturate(dot(viewDir, vSunDir)), FLORA_TRANSLUCENCY_POWER));
+}
+#endif
+
 float3 calc_flora_wind(float2 world_xy, float weight)
 {
 	float2 phase = world_xy * vWse2FloraWind.z + time_var * vWse2FloraWind.w;
@@ -5323,6 +5354,16 @@ VS_OUTPUT_FLORA vs_flora(uniform const int PcfMode, float4 vPosition : POSITION,
 	//shadow mapping variables
 	Out.SunLight = (vSunColor * 0.34f)* vMaterialColor * vColor;
 
+#if defined (SHADER_MODEL_3)
+	if (bFloraDirectionalLight)
+	{
+		// Up the plant, from the weight baked for the wind: nought at the base, one at the
+		// crown. Centred on one so a forest keeps its average brightness.
+		Out.SunLight.rgb *= lerp(1.0f - FLORA_CANOPY_CONTRAST, 1.0f + FLORA_CANOPY_CONTRAST, vWindWeight.a);
+		Out.SunLight.rgb += flora_translucency(vWorldPos.xyz) * vMaterialColor.rgb * vColor.rgb;
+	}
+#endif
+
 	if (PcfMode != PCF_NONE)
 	{
 		float4 ShadowPos = mul(matSunViewProj, vWorldPos);
@@ -5365,6 +5406,13 @@ VS_OUTPUT_FLORA vs_flora_Instanced(uniform const int PcfMode, float4 vPosition :
 	//   Out.Color = vColor * vMaterialColor * (vAmbientColor + vSunColor * 0.15f);
 	//shadow mapping variables
 	Out.SunLight = (vSunColor * 0.34f)* vMaterialColor * vColor;
+
+#if defined (SHADER_MODEL_3)
+	// No height weight here: the instanced path declares no COLOR1 at all, so this one
+	// gets the light through the leaf and not the gradient down the plant.
+	if (bFloraDirectionalLight)
+		Out.SunLight.rgb += flora_translucency(vWorldPos.xyz) * vMaterialColor.rgb * vColor.rgb;
+#endif
 
 	if (PcfMode != PCF_NONE)
 	{
@@ -5482,6 +5530,14 @@ VS_OUTPUT_FLORA vs_grass(uniform const int PcfMode, float4 vPosition : POSITION,
 	{
 		Out.SunLight = vSunColor * 0.5f * vColor;
 	}
+
+#if defined (SHADER_MODEL_3)
+	// Added after both branches, and no gradient down the blade: grass is thirty
+	// centimetres tall and has no crown to speak of. Backlit it does light up, and a
+	// field against a low sun is where that reads most.
+	if (bFloraDirectionalLight)
+		Out.SunLight.rgb += flora_translucency(vWorldPos.xyz) * vColor.rgb;
+#endif
 	//shadow mapping variables end
 	//apply fog
 	float d = length(P);
