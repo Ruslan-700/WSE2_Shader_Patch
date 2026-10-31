@@ -68,6 +68,10 @@
 // goes from about a twenty fifth of its light to all of it, which is a factor of twenty
 // five; this is an artist tuned specular already, so it only wants a nudge.
 #define SPECULAR_FRESNEL_MAX		3.0f
+// A hemisphere is a wide source, so its highlight is a wide lobe rather than the pinpoint
+// the sun gets. A quarter of the material power, and uniform only arithmetic, so the
+// multiply lands in the preshader rather than in the pixel.
+#define SKY_SPECULAR_POWER_SCALE	0.25f
 
 #define PCF_NONE					0
 #define PCF_DEFAULT					1
@@ -406,6 +410,17 @@
 	//
 	// Off by default, so an engine that does not set it leaves the highlights alone.
 	bool bSpecularFresnel = false;
+	// The sky is the other half of the light outdoors and the whole of it under cloud, and
+	// nothing here ever reflected it: vSkyLightColor appears nine times in this file and
+	// every one of them is diffuse. So mail and silk under an overcast sky, or in the shade
+	// of a wall, carry no highlight at all and read as painted cloth.
+	//
+	// Off by default, so an engine that does not set it leaves the highlights alone.
+	bool bSkyLightSpecular = false;
+	// The sky highlight on its own, everything else black. A term this soft does not read
+	// against a lit scene, which is what the water glint taught: three screenshots of it
+	// said nothing and the first debug frame said everything.
+	bool bSkyLightSpecularDebug = false;
 	// The sun's own reflection on water. Without it the only sun on a lake is the one
 	// percent diffuse term, so an evening sea is lit by the sky and by nothing else, and
 	// the one thing everybody has watched water do is missing.
@@ -3793,6 +3808,11 @@ PS_OUTPUT ps_main_standart ( VS_OUTPUT_STANDART In, uniform const int PcfMode,
 	Output.RGBColor.rgb *= tex_col.rgb;
 	Output.RGBColor.rgb *= In.VertexColor.rgb;
 	
+#if defined (SHADER_MODEL_3)
+	// Declared out here so the debug view at the end of the shader can reach it. Zero on a
+	// surface with no specular term at all, which is the right answer for that surface.
+	float3 sky_specular = 0;
+#endif
 	//add specular terms 
 	if(use_specularfactor) {
 		float4 fSpecular = 0;
@@ -3832,6 +3852,28 @@ PS_OUTPUT ps_main_standart ( VS_OUTPUT_STANDART In, uniform const int PcfMode,
 		{
 			fSpecular *= In.VertexColor;
 		}
+
+#if defined (SHADER_MODEL_3)
+		// The sky, reflected rather than only scattered. Direction and tangent space
+		// transform are already here - SkyLightDir is the interpolator the directional
+		// ambient revived - so no input and no uniform are added for this.
+		//
+		// Where there is no normal map that slot carries the point lights' specular
+		// instead, so the world space direction is taken there, exactly as the sun term
+		// above does with vSunDir.
+		//
+		// Not multiplied by sun_amount, and that is deliberate: a wall in the sun's shadow
+		// still faces the sky. The sky's diffuse term above is treated the same way.
+		// Added after the vertex colour rather than before it, beside the lamps, because
+		// it is not the sun.
+		if (bSkyLightSpecular)
+		{
+			float3 vSkyHalf = normalize( In.ViewDir + ((use_bumpmap) ? In.SkyLightDir : -vSkyLightDir) );
+
+			sky_specular = (specColor * vSkyLightColor * pow( saturate(dot(vSkyHalf, normal)), fMaterialPower * SKY_SPECULAR_POWER_SCALE )).rgb;
+			fSpecular.rgb += sky_specular;
+		}
+#endif
 		
 		if(use_bumpmap) 
 		{
@@ -3884,6 +3926,14 @@ PS_OUTPUT ps_main_standart ( VS_OUTPUT_STANDART In, uniform const int PcfMode,
 	}
 
 	APPLY_FOG(Output.RGBColor.rgb, In.Fog);
+
+#if defined (SHADER_MODEL_3)
+	// After the fog and the gamma deliberately: the question is how much sky this
+	// surface catches, and neither of those is part of the answer.
+	if (bSkyLightSpecularDebug)
+		Output.RGBColor.rgb = sky_specular;
+#endif
+
 	return Output;
 }
 
