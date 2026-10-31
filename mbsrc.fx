@@ -421,6 +421,24 @@
 	// against a lit scene, which is what the water glint taught: three screenshots of it
 	// said nothing and the first debug frame said everything.
 	bool bSkyLightSpecularDebug = false;
+	// The strongest lamp, worked out per pixel, for meshes whose light is baked. Their
+	// baked lamp channel is worth about four levels of 255 - measured, not guessed - and
+	// the engine refuses them dynamic lighting on top of it, so an interior prop is lit
+	// by ambient and nothing else. The channel is also decoded in world space and then
+	// dotted against a tangent space normal, the same mistake as the STR_TEMP sky axis.
+	//
+	// Nothing new is carried for this: PointLightDir is already there and already means
+	// the lamp. It is filled from vLightPosDir instead, when the engine says it picked
+	// one.
+	//
+	// Off by default, and the shader falls back to the baked channel whenever the engine
+	// sent no lamps, which is what an older exe with this effect does.
+	bool bStaticMeshPointLights = false;
+	// The lamp term of the bump techniques on its own, everything else black. Twice now
+	// a pair of screenshots has failed to say whether this term is there, and a pair
+	// taken from one spot is not possible - the key is read at startup and a restart
+	// moves the camera.
+	bool bStaticMeshPointLightsDebug = false;
 	// The sun's own reflection on water. Without it the only sun on a lake is the one
 	// percent diffuse term, so an evening sea is lit by the sky and by nothing else, and
 	// the one thing everybody has watched water do is missing.
@@ -833,6 +851,19 @@ float point_light_window(float LD, float rangeSqInv)
 	t = 1.0f - t * t;
 	return t * t;
 }
+
+// Which colour the lamp term in the bump techniques is multiplied by. vPointLightColor
+// is every lamp in the scene added together and then divided by its own brightest
+// channel - a hue and nothing else - which is all the baked channel could be paired
+// with, the baked vector not saying which lamp it came from. Once the engine picks the
+// strongest lamp per mesh, that lamp's own colour is the right one, flicker and all.
+//
+// Every term is uniform, so the choice is made once in the preshader, not per pixel.
+#if defined (SHADER_MODEL_3)
+#define BUMP_POINT_LIGHT_COLOR	((bStaticMeshPointLights && iLightPointCount > 0) ? vLightDiffuse[iLightIndices[0]] : vPointLightColor)
+#else
+#define BUMP_POINT_LIGHT_COLOR	vPointLightColor
+#endif
 
 #if defined (SHADER_MODEL_3)
 // One interior lamp, worked out per pixel. The direction arrives in tangent space, so the
@@ -2128,13 +2159,31 @@ VS_OUTPUT vs_main(uniform const int PcfMode, uniform const bool UseSecondLight, 
 	diffuse_light += saturate(dot(vWorldN, -vSkyLightDir)) * vSkyLightColor;
 
 	//point lights
+#if defined (SHADER_MODEL_3)
+	float4 point_lights = 0;
+#endif
 	#ifndef USE_LIGHTING_PASS
+#if defined (SHADER_MODEL_3)
+	point_lights = calculate_point_lights_diffuse(vWorldPos, vWorldN, false, false);
+	diffuse_light += point_lights;
+#else
 	diffuse_light += calculate_point_lights_diffuse(vWorldPos, vWorldN, false, false);
+#endif
 	#endif
 	
 	//apply material color
 	//	Out.Color = min(1, vMaterialColor * vColor * diffuse_light);
 	Out.Color = (vMaterialColor * vColor * diffuse_light);
+
+#if defined (SHADER_MODEL_3)
+	// The lamps alone. Most of what stands in a tavern is drawn by this technique, not
+	// by the bump ones, so without this the debug view misses the meshes the question
+	// is about. The albedo still multiplies this in the pixel shader, which the vertex
+	// side cannot prevent and which does not hide where the light falls; the sun needs
+	// no zeroing indoors, its diffuse being black there.
+	if (bStaticMeshPointLightsDebug)
+		Out.Color = float4(point_lights.rgb, 1.0f);
+#endif
 
 	//shadow mapping variables
 	float wNdotSun = saturate(dot(vWorldN, -vSunDir));
@@ -2190,13 +2239,31 @@ VS_OUTPUT vs_main_Instanced(uniform const int PcfMode, uniform const bool UseSec
 	diffuse_light += saturate(dot(vWorldN, -vSkyLightDir)) * vSkyLightColor;
 
 	//point lights
+#if defined (SHADER_MODEL_3)
+	float4 point_lights = 0;
+#endif
 	#ifndef USE_LIGHTING_PASS
+#if defined (SHADER_MODEL_3)
+	point_lights = calculate_point_lights_diffuse(vWorldPos, vWorldN, false, false);
+	diffuse_light += point_lights;
+#else
 	diffuse_light += calculate_point_lights_diffuse(vWorldPos, vWorldN, false, false);
+#endif
 	#endif
 	
 	//apply material color
 	//	Out.Color = min(1, vMaterialColor * vColor * diffuse_light);
 	Out.Color = (vMaterialColor * vColor * diffuse_light);
+
+#if defined (SHADER_MODEL_3)
+	// The lamps alone. Most of what stands in a tavern is drawn by this technique, not
+	// by the bump ones, so without this the debug view misses the meshes the question
+	// is about. The albedo still multiplies this in the pixel shader, which the vertex
+	// side cannot prevent and which does not hide where the light falls; the sun needs
+	// no zeroing indoors, its diffuse being black there.
+	if (bStaticMeshPointLightsDebug)
+		Out.Color = float4(point_lights.rgb, 1.0f);
+#endif
 
 	//shadow mapping variables
 	float wNdotSun = saturate(dot(vWorldN, -vSunDir));
@@ -2411,8 +2478,30 @@ VS_OUTPUT_BUMP vs_main_bump (uniform const int PcfMode, float4 vPosition : POSIT
 	#ifdef USE_LIGHTING_PASS
 	Out.PointLightDir = vWorldPos;
 	#else
-	Out.PointLightDir.rgb = 2.0f * vPointLightDir.rgb - 1.0f;
+	// The alpha goes through either way: dot3_multitex reads it as the mesh's own
+	// opacity, so the attenuation cannot live there. It rides in the length of the
+	// direction instead, which the pixel shader dots without normalizing it first, so
+	// the two come to the same thing.
 	Out.PointLightDir.a = vPointLightDir.a;
+
+#if defined (SHADER_MODEL_3)
+	if (bStaticMeshPointLights && iLightPointCount > 0)
+	{
+		const int light_index = iLightIndices[0];
+		float3 point_to_light = vLightPosDir[light_index] - vWorldPos.xyz;
+		float LD = dot(point_to_light, point_to_light);
+		float atten = saturate(1.0f / LD) * point_light_window(LD, vLightRangeSqInv[light_index]);
+
+		// Tangent space, like SunLightDir above, because that is the space the normal read
+		// out of the map lives in. The baked channel is not transformed at all, which is
+		// why a baked lamp has never agreed with the bumps it was supposed to be lighting.
+		Out.PointLightDir.xyz = mul(TBNMatrix, normalize(point_to_light)) * atten;
+	}
+	else
+#endif
+	{
+		Out.PointLightDir.xyz = 2.0f * vPointLightDir.rgb - 1.0f;
+	}
 	#endif
 	
 	Out.VertexColor = vVertexColor;
@@ -2471,8 +2560,16 @@ PS_OUTPUT ps_main_bump( VS_OUTPUT_BUMP In, uniform const int PcfMode )
 	}
 	total_light += saturate(dot(In.SkyLightDir.xyz, normal.xyz)) * vSkyLightColor;
 	
+#if defined (SHADER_MODEL_3)
+	float3 lamp_term = 0;
+#endif
 	#ifndef USE_LIGHTING_PASS
-		total_light += saturate(dot(In.PointLightDir.xyz, normal.xyz)) * vPointLightColor;
+#if defined (SHADER_MODEL_3)
+		lamp_term = (saturate(dot(In.PointLightDir.xyz, normal.xyz)) * BUMP_POINT_LIGHT_COLOR).rgb;
+		total_light.rgb += lamp_term;
+#else
+		total_light += saturate(dot(In.PointLightDir.xyz, normal.xyz)) * BUMP_POINT_LIGHT_COLOR;
+#endif
 	#endif
 
 	Output.RGBColor.rgb = total_light.rgb;
@@ -2489,6 +2586,14 @@ PS_OUTPUT ps_main_bump( VS_OUTPUT_BUMP In, uniform const int PcfMode )
 	OUTPUT_GAMMA(Output.RGBColor.rgb);
 
 	APPLY_FOG(Output.RGBColor.rgb, In.Fog);
+
+#if defined (SHADER_MODEL_3)
+	// After the fog on purpose: the question is how much lamp this surface catches, and
+	// the air in front of it is not part of the answer.
+	if (bStaticMeshPointLightsDebug)
+		Output.RGBColor.rgb = lamp_term;
+#endif
+
 	return Output;
 }
 PS_OUTPUT ps_main_bump_simple( VS_OUTPUT_BUMP In, uniform const int PcfMode )
@@ -2521,8 +2626,16 @@ PS_OUTPUT ps_main_bump_simple( VS_OUTPUT_BUMP In, uniform const int PcfMode )
 	total_light += ((saturate(dot(In.SunLightDir.xyz, normal.xyz)) * (sun_amount * sun_amount))) * vSunColor;
 	
 	total_light += saturate(dot(In.SkyLightDir.xyz, normal.xyz)) * vSkyLightColor;
+#if defined (SHADER_MODEL_3)
+	float3 lamp_term = 0;
+#endif
 	#ifndef USE_LIGHTING_PASS
-		total_light += saturate(dot(In.PointLightDir.xyz, normal.xyz)) * vPointLightColor;
+#if defined (SHADER_MODEL_3)
+		lamp_term = (saturate(dot(In.PointLightDir.xyz, normal.xyz)) * BUMP_POINT_LIGHT_COLOR).rgb;
+		total_light.rgb += lamp_term;
+#else
+		total_light += saturate(dot(In.PointLightDir.xyz, normal.xyz)) * BUMP_POINT_LIGHT_COLOR;
+#endif
 	#endif
 
 	Output.RGBColor.rgb = total_light.rgb;
@@ -2548,6 +2661,14 @@ PS_OUTPUT ps_main_bump_simple( VS_OUTPUT_BUMP In, uniform const int PcfMode )
 
 
 	APPLY_FOG(Output.RGBColor.rgb, In.Fog);
+
+#if defined (SHADER_MODEL_3)
+	// After the fog on purpose: the question is how much lamp this surface catches, and
+	// the air in front of it is not part of the answer.
+	if (bStaticMeshPointLightsDebug)
+		Output.RGBColor.rgb = lamp_term;
+#endif
+
 	return Output;
 }
 PS_OUTPUT ps_main_bump_simple_multitex( VS_OUTPUT_BUMP In, uniform const int PcfMode )
@@ -2580,8 +2701,16 @@ PS_OUTPUT ps_main_bump_simple_multitex( VS_OUTPUT_BUMP In, uniform const int Pcf
 	total_light += (saturate(dot(In.SunLightDir.xyz, normal.xyz)) * (sun_amount)) * vSunColor;
 	
 	total_light += saturate(dot(In.SkyLightDir.xyz, normal.xyz)) * vSkyLightColor;
+#if defined (SHADER_MODEL_3)
+	float3 lamp_term = 0;
+#endif
 	#ifndef USE_LIGHTING_PASS
-		total_light += saturate(dot(In.PointLightDir.xyz, normal.xyz)) * vPointLightColor;
+#if defined (SHADER_MODEL_3)
+		lamp_term = (saturate(dot(In.PointLightDir.xyz, normal.xyz)) * BUMP_POINT_LIGHT_COLOR).rgb;
+		total_light.rgb += lamp_term;
+#else
+		total_light += saturate(dot(In.PointLightDir.xyz, normal.xyz)) * BUMP_POINT_LIGHT_COLOR;
+#endif
 	#endif
 
 	Output.RGBColor.rgb = total_light.rgb;
@@ -2602,6 +2731,14 @@ PS_OUTPUT ps_main_bump_simple_multitex( VS_OUTPUT_BUMP In, uniform const int Pcf
 	
 	
 	APPLY_FOG(Output.RGBColor.rgb, In.Fog);
+
+#if defined (SHADER_MODEL_3)
+	// After the fog on purpose: the question is how much lamp this surface catches, and
+	// the air in front of it is not part of the answer.
+	if (bStaticMeshPointLightsDebug)
+		Output.RGBColor.rgb = lamp_term;
+#endif
+
 	return Output;
 }
 
@@ -2767,13 +2904,31 @@ VS_OUTPUT_ENVMAP_SPECULAR vs_envmap_specular(uniform const int PcfMode, float4 v
 	diffuse_light += saturate(dot(vWorldN, -vSkyLightDir)) * vSkyLightColor;
 
 	//point lights
+#if defined (SHADER_MODEL_3)
+	float4 point_lights = 0;
+#endif
 	#ifndef USE_LIGHTING_PASS
+#if defined (SHADER_MODEL_3)
+	point_lights = calculate_point_lights_diffuse(vWorldPos, vWorldN, false, false);
+	diffuse_light += point_lights;
+#else
 	diffuse_light += calculate_point_lights_diffuse(vWorldPos, vWorldN, false, false);
+#endif
 	#endif
 	
 	//apply material color
 	//	Out.Color = min(1, vMaterialColor * vColor * diffuse_light);
 	Out.Color = (vMaterialColor * vColor * diffuse_light);
+
+#if defined (SHADER_MODEL_3)
+	// The lamps alone. Most of what stands in a tavern is drawn by this technique, not
+	// by the bump ones, so without this the debug view misses the meshes the question
+	// is about. The albedo still multiplies this in the pixel shader, which the vertex
+	// side cannot prevent and which does not hide where the light falls; the sun needs
+	// no zeroing indoors, its diffuse being black there.
+	if (bStaticMeshPointLightsDebug)
+		Out.Color = float4(point_lights.rgb, 1.0f);
+#endif
 	//shadow mapping variables
 	float wNdotSun = max(-0.0001f,dot(vWorldN, -vSunDir));
 	Out.SunLight = (wNdotSun) * vSunColor * vMaterialColor * vColor;
@@ -2872,13 +3027,31 @@ VS_OUTPUT_ENVMAP_SPECULAR vs_envmap_specular_Instanced(uniform const int PcfMode
 	diffuse_light += saturate(dot(vWorldN, -vSkyLightDir)) * vSkyLightColor;
 
 	//point lights
+#if defined (SHADER_MODEL_3)
+	float4 point_lights = 0;
+#endif
 	#ifndef USE_LIGHTING_PASS
+#if defined (SHADER_MODEL_3)
+	point_lights = calculate_point_lights_diffuse(vWorldPos, vWorldN, false, false);
+	diffuse_light += point_lights;
+#else
 	diffuse_light += calculate_point_lights_diffuse(vWorldPos, vWorldN, false, false);
+#endif
 	#endif
 	
 	//apply material color
 	//	Out.Color = min(1, vMaterialColor * vColor * diffuse_light);
 	Out.Color = (vMaterialColor * vColor * diffuse_light);
+
+#if defined (SHADER_MODEL_3)
+	// The lamps alone. Most of what stands in a tavern is drawn by this technique, not
+	// by the bump ones, so without this the debug view misses the meshes the question
+	// is about. The albedo still multiplies this in the pixel shader, which the vertex
+	// side cannot prevent and which does not hide where the light falls; the sun needs
+	// no zeroing indoors, its diffuse being black there.
+	if (bStaticMeshPointLightsDebug)
+		Out.Color = float4(point_lights.rgb, 1.0f);
+#endif
 	//shadow mapping variables
 	float wNdotSun = max(-0.0001f,dot(vWorldN, -vSunDir));
 	Out.SunLight = (wNdotSun) * vSunColor * vMaterialColor * vColor;
@@ -5572,13 +5745,31 @@ VS_OUTPUT_MAP_BUMP vs_main_map_bump(uniform const int PcfMode, float4 vPosition 
 	diffuse_light += saturate(dot(vWorldN, -vSkyLightDir)) * vSkyLightColor;
 	
 	//point lights
+#if defined (SHADER_MODEL_3)
+	float4 point_lights = 0;
+#endif
 	#ifndef USE_LIGHTING_PASS
+#if defined (SHADER_MODEL_3)
+	point_lights = calculate_point_lights_diffuse(vWorldPos, vWorldN, false, false);
+	diffuse_light += point_lights;
+#else
 	diffuse_light += calculate_point_lights_diffuse(vWorldPos, vWorldN, false, false);
+#endif
 	#endif
 	
 	//apply material color
 	//	Out.Color = min(1, vMaterialColor * vColor * diffuse_light);
 	Out.Color = (vMaterialColor * vColor * diffuse_light);
+
+#if defined (SHADER_MODEL_3)
+	// The lamps alone. Most of what stands in a tavern is drawn by this technique, not
+	// by the bump ones, so without this the debug view misses the meshes the question
+	// is about. The albedo still multiplies this in the pixel shader, which the vertex
+	// side cannot prevent and which does not hide where the light falls; the sun needs
+	// no zeroing indoors, its diffuse being black there.
+	if (bStaticMeshPointLightsDebug)
+		Out.Color = float4(point_lights.rgb, 1.0f);
+#endif
 
 	//shadow mapping variables
 
