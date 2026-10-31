@@ -491,6 +491,17 @@
 	// effect does not declare it, is answered no, and keeps the cutout it has always had.
 	bool bAlphaCoverage = false;
 #endif
+	// Where the cut out foliage clips itself: x for flora, y for grass, the author's own
+	// two numbers, lifted out of the literals they were so that they can be named.
+	//
+	// Naming them is the point. The engine has to know which techniques cut themselves
+	// out - that is how it decides what may write into the depth texture - and it finds
+	// out by asking the effect which techniques use this parameter. bAlphaCoverage used to
+	// answer that, but only the shader model 3 build declares it, so the question could
+	// not be put at all on model 2 while ps_main_water reads that texture in both. A
+	// module with its own effect does not declare this either, is answered no, and keeps
+	// the depth texture it has always had.
+	float2 vWse2FoliageClip = {0.05f, 0.1f};
 
 // Rescales the alpha around the threshold by its own gradient, so the transition is one
 // pixel wide wherever the mip chain has flattened it. The gradient is taken before the
@@ -1714,7 +1725,7 @@ struct VS_OUTPUT_WATER
 	float3 ViewOffset	: TEXCOORD7;
 #endif
 };
-VS_OUTPUT_WATER vs_main_water(float4 vPosition : POSITION, float3 vNormal : NORMAL, float4 vColor : COLOR, float2 tc : TEXCOORD0,  float3 vTangent : TANGENT, float3 vBinormal : BINORMAL)
+VS_OUTPUT_WATER vs_main_water(float4 vPosition : POSITION, float3 vNormal : NORMAL, float4 vColor : COLOR, float4 vCalmness : COLOR1, float2 tc : TEXCOORD0,  float3 vTangent : TANGENT, float3 vBinormal : BINORMAL)
 {
 	VS_OUTPUT_WATER Out = (VS_OUTPUT_WATER) 0;
 
@@ -1723,13 +1734,30 @@ VS_OUTPUT_WATER vs_main_water(float4 vPosition : POSITION, float3 vNormal : NORM
 	// from the world position so neighbouring water meshes agree along their seam, and
 	// the height goes into object z - the same thing for every water surface the engine
 	// builds, all of which are horizontal.
+	//
+	// How calm this piece of water is rides in the alpha of the second vertex colour,
+	// baked by the engine from the real depth under the vertex and the distance from it to
+	// the nearest dry ground: zero out at sea, one in a puddle. Nothing in a scene says
+	// which water is which - sea, lake, river and the pool in a swamp are one mesh on one
+	// plane with one material and this one shader - so the generator measures it while it
+	// still has the terrain grid in hand, and sea waves stop crossing a bog.
+	//
+	// The channel carries calmness and not waviness because zero has to be the harmless
+	// answer: a water mesh read from a resource has no second colour at all, and an engine
+	// older than this effect leaves the weight in vWse2WaveMotion.w at zero. Water nobody
+	// measured therefore waves exactly as it did before. That weight is also how a scene
+	// takes the wave back - scene_set_water_waves clears it, the author having said for
+	// themselves what this water does.
 	float3 vWaveWorld = (float3)mul(matWorld, vPosition);
-	float wave_fade = 1.0f - saturate(length(vCameraPos.xyz - vWaveWorld) * vWse2WaveMotion.z);
+	float wave_fade = (1.0f - saturate(length(vCameraPos.xyz - vWaveWorld) * vWse2WaveMotion.z))
+		* (1.0f - vCalmness.a * vWse2WaveMotion.w);
 	float2 wave_sin, wave_cos;
 
 	sincos(vWaveWorld.xy * vWse2WaveInfo.zw + time_var * vWse2WaveMotion.xy, wave_sin, wave_cos);
 
-	vPosition.z += dot(vWse2WaveInfo.xy, wave_sin) * wave_fade;
+	float wave_height = dot(vWse2WaveInfo.xy, wave_sin) * wave_fade;
+
+	vPosition.z += wave_height;
 
 	// And the slope, which is that sum differentiated. Viking Conquest moves the vertices
 	// and leaves the normal pointing straight up, so its water changes shape without
@@ -1787,7 +1815,22 @@ VS_OUTPUT_WATER vs_main_water(float4 vPosition : POSITION, float3 vNormal : NORM
 		Out.projCoord.xy = (float2(Out.Pos.x, -Out.Pos.y)+Out.Pos.w)/2;
 		Out.projCoord.xy += (vDepthRT_HalfPixel_ViewportSizeInv.xy * Out.Pos.w);
 		Out.projCoord.zw = Out.Pos.zw;
-		Out.Depth = Out.Pos.z * far_clip_Inv;
+		// Deliberately the depth of the water at rest, the wave taken back off. This is
+		// the value the pixel shader compares against the bottom to fade the water out
+		// where the two come together, and that is a fact about the bottom and the still
+		// surface. Give it a crest instead and the fade pulses with the swell: Out.Depth
+		// is divided by a far plane of 1000 and the shoreline test scales the difference
+		// by 2048, so a crest of 0.15 m swings the opacity by a third - a patch of water
+		// running over the shallows, and most visible over anything lying in them, a leaf
+		// on the water being exactly where that fade sits in its transition band.
+		//
+		// _m22 is what object z contributes to clip z under mul(matrix, vector), so this
+		// takes off the wave and nothing else, in one instruction, rather than projecting
+		// the vertex a second time.
+		//
+		// The screen coordinates above are deliberately NOT corrected: they ask what is
+		// behind this pixel, and the pixel really is where the wave put it.
+		Out.Depth = (Out.Pos.z - wave_height * matWorldViewProj._m22) * far_clip_Inv;
 	}
 	
 	return Out;
@@ -5437,7 +5480,7 @@ PS_OUTPUT ps_flora(VS_OUTPUT_FLORA In, uniform const int PcfMode)
 { 
 	PS_OUTPUT Output;
 	float4 tex_col = tex2D(MeshTextureSampler, In.Tex0);
-	FOLIAGE_CUTOUT(tex_col, 0.05f);
+	FOLIAGE_CUTOUT(tex_col, vWse2FoliageClip.x);
 	
 	INPUT_TEX_GAMMA(tex_col.rgb);
 
@@ -5488,7 +5531,7 @@ PS_OUTPUT ps_flora_no_shadow(VS_OUTPUT_FLORA_NO_SHADOW In)
 { 
 	PS_OUTPUT Output;
 	float4 tex_col = tex2D(MeshTextureSampler, In.Tex0);
-	FOLIAGE_CUTOUT(tex_col, 0.05f);
+	FOLIAGE_CUTOUT(tex_col, vWse2FoliageClip.x);
 	
 	INPUT_TEX_GAMMA(tex_col.rgb);
 
@@ -5555,7 +5598,7 @@ PS_OUTPUT ps_grass(VS_OUTPUT_FLORA In, uniform const int PcfMode)
 	float4 tex_col = tex2D(GrassTextureSampler, In.Tex0);
 	
 	//    clip(tex_col.a - 0.05f);
-	FOLIAGE_CUTOUT(tex_col, 0.1f);
+	FOLIAGE_CUTOUT(tex_col, vWse2FoliageClip.y);
 	
 	INPUT_TEX_GAMMA(tex_col.rgb);
 
@@ -5609,7 +5652,7 @@ PS_OUTPUT ps_grass_no_shadow(VS_OUTPUT_FLORA_NO_SHADOW In)
 	PS_OUTPUT Output;
 	float4 tex_col = tex2D(MeshTextureSampler, In.Tex0);
 	
-	FOLIAGE_CUTOUT(tex_col, 0.1f);
+	FOLIAGE_CUTOUT(tex_col, vWse2FoliageClip.y);
 	
 	INPUT_TEX_GAMMA(tex_col.rgb);
 
