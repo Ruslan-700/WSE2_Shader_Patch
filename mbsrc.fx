@@ -1711,7 +1711,16 @@ struct VS_OUTPUT_WATER
 	float  Fog          : FOG;
 	
 	float4 projCoord 	: TEXCOORD5;
+#if defined(SHADER_MODEL_3)
+	// x is the depth, and yzw are the sun's shadow map coordinates riding in the three
+	// components it was never using. They fit because the sun projects orthographically,
+	// so the fourth component is always one and tex2Dproj divides by nothing; and they
+	// had to fit here rather than take a register of their own, because the water is at
+	// nine interpolators of ten and the last one is wanted elsewhere.
+	float4 Depth		: TEXCOORD6;
+#else
 	float  Depth    	: TEXCOORD6; 
+#endif
 #if defined(SHADER_MODEL_3)
 	// The way to the camera in tangent space, and deliberately not normalised. CameraDir
 	// above is normalised first and interpolated after, which is accurate only while the
@@ -1830,8 +1839,18 @@ VS_OUTPUT_WATER vs_main_water(float4 vPosition : POSITION, float3 vNormal : NORM
 		//
 		// The screen coordinates above are deliberately NOT corrected: they ask what is
 		// behind this pixel, and the pixel really is where the wave put it.
-		Out.Depth = (Out.Pos.z - wave_height * matWorldViewProj._m22) * far_clip_Inv;
+		Out.Depth.x = (Out.Pos.z - wave_height * matWorldViewProj._m22) * far_clip_Inv;
 	}
+
+#if defined(SHADER_MODEL_3)
+	// Where this piece of water sits in the sun's own view, so the pixel shader can ask
+	// whether anything stands between it and the sun. Outside the branch above, unlike
+	// the depth it shares a register with: that one serves the depth effects and this
+	// one serves the glint, which is drawn whether those are on or not. Written from
+	// the displaced position, because a crest is fifteen centimetres and a shadow texel
+	// is tens of them.
+	Out.Depth.yzw = mul(matSunViewProj, vPosition).xyz;
+#endif
 	
 	return Out;
 }
@@ -1841,7 +1860,8 @@ VS_OUTPUT_WATER vs_main_water(float4 vPosition : POSITION, float3 vNormal : NORM
 // the line this was written from, and it was chosen against these same normal maps.
 static const float WATER_GLINT_POWER = 100.0f;
 
-PS_OUTPUT ps_main_water( VS_OUTPUT_WATER In, uniform const bool use_high, uniform const bool apply_depth, uniform const bool mud_factor )
+PS_OUTPUT ps_main_water( VS_OUTPUT_WATER In, uniform const bool use_high, uniform const bool apply_depth, uniform const bool mud_factor,
+							uniform const int PcfMode = PCF_NONE )
 { 
 	PS_OUTPUT Output;
 	
@@ -1951,17 +1971,17 @@ PS_OUTPUT ps_main_water( VS_OUTPUT_WATER In, uniform const bool use_high, unifor
 		float depth = tex2Dproj(DepthTextureSampler, In.projCoord).r;
 	
 		float alpha_factor;
-		if((depth+0.0005) < In.Depth) {
+		if((depth+0.0005) < In.Depth.x) {
 			alpha_factor = 1;
 		}else {
-			alpha_factor = saturate(/*max(0, */(depth - In.Depth) * 2048);
+			alpha_factor = saturate(/*max(0, */(depth - In.Depth.x) * 2048);
 		}
 		
 		Output.RGBColor.w *= alpha_factor;
 		
 		
 		//add some alpha to deep areas?
-		Output.RGBColor.w += saturate((depth - In.Depth) * 32);
+		Output.RGBColor.w += saturate((depth - In.Depth.x) * 32);
 		
 		
 		static const bool use_refraction = true;
@@ -2017,8 +2037,25 @@ PS_OUTPUT ps_main_water( VS_OUTPUT_WATER In, uniform const bool use_high, unifor
 		// The exact direction, not the one interpolated from the vertices - see ViewOffset.
 		float3 exact_view = normalize(In.ViewOffset);
 		float3 half_vector = normalize(In.LightDir_Alpha.xyz + exact_view);
+
+		// And whether the sun is reaching this water at all. Nothing else in ps_main_water
+		// ever asked - GetSunAmount had no occurrence in it and the sun arrives only as
+		// In.LightDif, which is vSunColor with no shadow term - so a lake went on carrying
+		// the sun's path with a wall standing squarely in front of it.
+		//
+		// Only the glint is shadowed, not the water. What the surface mirrors is the sky,
+		// and a lake in the shade of a wall still mirrors it; the sun is the one thing on
+		// this surface that an occluder can take away.
+		//
+		// The texel position is worked out here rather than interpolated, the way
+		// STANDART_SHADOW_TEXEL_POS already does for the same reason.
+		float sun_amount = 1.0f;
+
+		if (PcfMode != PCF_NONE)
+			sun_amount = GetSunAmount(PcfMode, float4(In.Depth.yzw, 1.0f), In.Depth.yz * fShadowMapSize);
+
 		float3 glint = In.LightDif.rgb
-			* (pow(saturate(dot(normal, half_vector)), WATER_GLINT_POWER) * fresnel);
+			* (pow(saturate(dot(normal, half_vector)), WATER_GLINT_POWER) * fresnel * sun_amount);
 
 		if (bWaterSunGlintDebug)
 		{
@@ -2076,6 +2113,76 @@ technique watermap_mud_high
 		PixelShader = compile PS_PROFILE_HIGH ps_main_water(true, true, true);
 	}
 }
+#if defined(SHADER_MODEL_3)
+// The shadowed counterparts. The engine picks these by name whenever the context casts sun
+// shadows, with no flag on the shader record and no engine change: rglTechnique looks for
+// _SHDW and _SHDWNVIDIA beside every technique and falls back to the plain one when they
+// are absent, which is exactly what the shader model 2 build and a module's own effect do.
+technique watermap_SHDW
+{
+	pass P0
+	{
+		VertexShader = compile VS_PROFILE vs_main_water();
+		PixelShader = compile PS_PROFILE ps_main_water(false, true, false, PCF_DEFAULT);
+	}
+}
+technique watermap_SHDWNVIDIA
+{
+	pass P0
+	{
+		VertexShader = compile VS_PROFILE vs_main_water();
+		PixelShader = compile PS_PROFILE_EXT ps_main_water(false, true, false, PCF_NVIDIA);
+	}
+}
+technique watermap_high_SHDW
+{
+	pass P0
+	{
+		VertexShader = compile VS_PROFILE vs_main_water();
+		PixelShader = compile PS_PROFILE_HIGH ps_main_water(true, true, false, PCF_DEFAULT);
+	}
+}
+technique watermap_high_SHDWNVIDIA
+{
+	pass P0
+	{
+		VertexShader = compile VS_PROFILE vs_main_water();
+		PixelShader = compile PS_PROFILE_EXT ps_main_water(true, true, false, PCF_NVIDIA);
+	}
+}
+technique watermap_mud_SHDW
+{
+	pass P0
+	{
+		VertexShader = compile VS_PROFILE vs_main_water();
+		PixelShader = compile PS_PROFILE ps_main_water(false, true, true, PCF_DEFAULT);
+	}
+}
+technique watermap_mud_SHDWNVIDIA
+{
+	pass P0
+	{
+		VertexShader = compile VS_PROFILE vs_main_water();
+		PixelShader = compile PS_PROFILE_EXT ps_main_water(false, true, true, PCF_NVIDIA);
+	}
+}
+technique watermap_mud_high_SHDW
+{
+	pass P0
+	{
+		VertexShader = compile VS_PROFILE vs_main_water();
+		PixelShader = compile PS_PROFILE_HIGH ps_main_water(true, true, true, PCF_DEFAULT);
+	}
+}
+technique watermap_mud_high_SHDWNVIDIA
+{
+	pass P0
+	{
+		VertexShader = compile VS_PROFILE vs_main_water();
+		PixelShader = compile PS_PROFILE_EXT ps_main_water(true, true, true, PCF_NVIDIA);
+	}
+}
+#endif
 /*technique watermap_for_objects
 {
 	pass P0
