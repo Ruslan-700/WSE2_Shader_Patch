@@ -3438,6 +3438,13 @@ struct VS_OUTPUT_ENVMAP_SPECULAR
 	float4 ShadowTexCoord		: TEXCOORD2;
 	float2 ShadowTexelPos		: TEXCOORD3;
 	float3 vSpecular            : TEXCOORD4;
+#if defined (SHADER_MODEL_3)
+	// Which way this surface reflects, in world space. The sphere map coordinate beside it
+	// is built in view space, which is why the stock reflection never moves when a blade
+	// is turned: it does not know where anything is. This does, and it is worked out in
+	// the vertex shader because the direction varies smoothly and the camera is a uniform.
+	float3 WorldReflect         : TEXCOORD5;
+#endif
 };
 VS_OUTPUT_ENVMAP_SPECULAR vs_envmap_specular(uniform const int PcfMode, float4 vPosition : POSITION, float3 vNormal : NORMAL, float2 tc : TEXCOORD0, float4 vColor : COLOR0)
 {
@@ -3495,6 +3502,10 @@ VS_OUTPUT_ENVMAP_SPECULAR vs_envmap_specular(uniform const int PcfMode, float4 v
 	//   envpos *= 0.5f;
 
 	Out.Tex0.zw = envpos;
+
+#if defined (SHADER_MODEL_3)
+	Out.WorldReflect = reflect(-relative_cam_pos, vWorldN);
+#endif
 
 	float4 diffuse_light = vAmbientColor;
 	//   diffuse_light.rgb *= gradient_factor * (gradient_offset + vWorldN.z);
@@ -3619,6 +3630,10 @@ VS_OUTPUT_ENVMAP_SPECULAR vs_envmap_specular_Instanced(uniform const int PcfMode
 
 	Out.Tex0.zw = envpos;
 
+#if defined (SHADER_MODEL_3)
+	Out.WorldReflect = reflect(-relative_cam_pos, vWorldN);
+#endif
+
 	float4 diffuse_light = vAmbientColor;
 	//   diffuse_light.rgb *= gradient_factor * (gradient_offset + vWorldN.z);
 
@@ -3700,6 +3715,24 @@ PS_OUTPUT ps_envmap_specular(VS_OUTPUT_ENVMAP_SPECULAR In, uniform const int Pcf
 	envpos *= 0.5f;
 */	
 	float3 envColor = tex2D(EnvTextureSampler, In.Tex0.zw).rgb;
+
+#if defined (SHADER_MODEL_3)
+	// Under the sky this scene actually has. The picture in earthenvmap is a blurred
+	// village with its own trees and ground, and that is worth keeping - so the baked sky
+	// multiplies it rather than replacing it, the same bargain the sky highlight strikes.
+	// Divided by its own average, so a blade receives the same light on average as before
+	// and only gains the contrast: brighter where the real sky is bright, and moving as
+	// the blade turns, which the view space sphere map cannot do at all.
+	if (vWse2SkyCube[9].w > 0.0f)
+	{
+		float3 skyReflect = normalize(In.WorldReflect);
+		// Mirrored in x like everything that reads this cube: its addressing is left
+		// handed and this world is not.
+		float3 mirrored = texCUBE(SkyCubeSampler, float3(-skyReflect.x, skyReflect.yz)).rgb * vWse2SkyCube[9].xyz;
+
+		envColor *= lerp(1.0f, mirrored, vWse2SkyCube[9].w);
+	}
+#endif
 	
 	// Compute normal dot half for specular light
 	//	float4 fSpecular = 4.0f * specColor * vSpecularColor * pow( saturate( dot( vHalf, normalize( In.worldNormal) ) ), fMaterialPower);
@@ -3760,6 +3793,24 @@ PS_OUTPUT ps_envmap_specular_singlespec(VS_OUTPUT_ENVMAP_SPECULAR In, uniform co
 	envpos *= 0.5f;
 */	
 	float3 envColor = tex2D(EnvTextureSampler, In.Tex0.zw).rgb;
+
+#if defined (SHADER_MODEL_3)
+	// Under the sky this scene actually has. The picture in earthenvmap is a blurred
+	// village with its own trees and ground, and that is worth keeping - so the baked sky
+	// multiplies it rather than replacing it, the same bargain the sky highlight strikes.
+	// Divided by its own average, so a blade receives the same light on average as before
+	// and only gains the contrast: brighter where the real sky is bright, and moving as
+	// the blade turns, which the view space sphere map cannot do at all.
+	if (vWse2SkyCube[9].w > 0.0f)
+	{
+		float3 skyReflect = normalize(In.WorldReflect);
+		// Mirrored in x like everything that reads this cube: its addressing is left
+		// handed and this world is not.
+		float3 mirrored = texCUBE(SkyCubeSampler, float3(-skyReflect.x, skyReflect.yz)).rgb * vWse2SkyCube[9].xyz;
+
+		envColor *= lerp(1.0f, mirrored, vWse2SkyCube[9].w);
+	}
+#endif
 	
 	// Compute normal dot half for specular light
 	//	float4 fSpecular = 4.0f * specColor * vSpecularColor * pow( saturate( dot( vHalf, normalize( In.worldNormal) ) ), fMaterialPower);
