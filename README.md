@@ -65,6 +65,42 @@ model 2 image, so `EffectShaderModel` ships as `2`. One known difference already
 9 does not apply fixed function fog with a `ps_3_0` pixel shader, so the shader model 3
 build draws without distance fog until the fog blend moves into the shaders.
 
+## The depth pre-pass, `earlyz_wse2.fxo`
+
+A second effect, unrelated to the pairing table. Warband draws a depth-only pass before the
+scene and keeps the result as a texture; the ambient occlusion, the sun shafts, the depth of
+field and the water's soft edge all read it. That pass has its own effect, `earlyZ.fxo`, and
+TaleWorlds never published its source - the pack that carried `mbsrc.fx` did not include it
+and no module has ever shipped one, so only the compiled file exists. `earlyz_wse2.fx` here
+is written from a disassembly of it and is meant to behave identically, bar one addition.
+
+The addition is the wind. Once WSE2 let foliage into this pass, a bush was written into the
+depth texture in its resting pose and drawn swaying, so its silhouette lagged behind it and
+everything reading that texture found the leaves in the wrong place. The new technique sways
+it with the same expression, fed the same numbers, as the main effect - which is why the two
+sources live in one repository and build from one script. A term that differed would leave
+the silhouette lagging differently, which is worse than not having it at all.
+
+The search mirrors the one above, with one difference in order:
+
+    1. <module>\earlyZ.fxo      the module's own - and the search stops here
+    2. <module>\earlyz_wse2.fxo a build made for that module
+    3. earlyz_wse2.fxo          what WSE2 ships
+    4. earlyZ.fxo               what the game shipped
+
+A module's own file wins outright here, where for the main effect ours wins inside the
+module's folder. The reason is what each file is: a `mb_wse2_*` found in a module folder is
+built from that module's own source and so adds techniques without losing any, while an
+`earlyZ.fxo` found there is the module's own work and may hold techniques nothing else knows
+about. `bUseWSE2Effect` governs both effects together - the depth pass and the frame have to
+agree about where the leaves are.
+
+In `rgl_log.txt`:
+
+    EARLYZ file=earlyz_wse2.fxo
+
+Only with `bDepthEffects` on; without it no depth pass is built and no effect is loaded.
+
 ## Requirements
 
 A WSE2 build that searches for `mb_wse2_*` and carries `wse2_shaders.ini` and
@@ -90,7 +126,7 @@ Only if you are covering a module WSE2 does not ship a build for.
 
 | Target | Take | Copy to |
 | --- | --- | --- |
-| Stock Warband, and any module without its own effect | `mb_wse2_2a.fxo`, `mb_wse2_2b.fxo` | the Warband folder |
+| Stock Warband, and any module without its own effect | `mb_wse2_2a.fxo`, `mb_wse2_2b.fxo`, `earlyz_wse2.fxo` | the Warband folder |
 | Napoleonic Wars | `mb_wse2_2a.fxo`, `mb_wse2_2b.fxo`, `wse2_shaders.ini` | `Modules\Napoleonic Wars` |
 | Viking Conquest | `mb_wse2_2a.fxo`, `mb_wse2_2b.fxo` | `Modules\Viking Conquest` |
 
@@ -163,7 +199,8 @@ builds can be reproduced and audited; apart from the added techniques they are u
 ## Layout
 
     mbsrc.fx                     retail Warband shader source, techniques added
-    compile_fx.bat               builds mb_wse2_2a/2b/3_0.fxo from it
+    earlyz_wse2.fx               the depth pre-pass, rewritten from a disassembly
+    compile_fx.bat               builds all four effects from the two sources
     fx_configuration.h           needed to compile, unchanged from the game
     fxc.exe, D3Dcompiler_47.dll  the shader compiler
 

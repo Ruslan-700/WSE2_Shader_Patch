@@ -13,5 +13,14 @@ pushd "%~dp0"
 "%~dp0fxc.exe" /D PS_2_X=ps_2_a  /T fx_2_0 /Fo mb_wse2_2a.fxo mbsrc.fx
 "%~dp0fxc.exe" /D PS_2_X=ps_2_b  /T fx_2_0 /Fo mb_wse2_2b.fxo mbsrc.fx
 "%~dp0fxc.exe" /D SHADER_MODEL_3 /T fx_2_0 /Fo mb_wse2_3_0.fxo mbsrc.fx
+
+rem The depth pre-pass. One build, shader model 2 throughout, because every shader in it
+rem writes a distance and nothing else. It belongs to WSE2 under its own name, so it
+rem overwrites neither the game's earlyZ.fxo nor a module's - and a module that ships its
+rem own keeps it. The wind expression inside has to stay identical to calc_flora_wind in
+rem mbsrc.fx: the two displace the same plant, one for the frame and one for the depth
+rem texture, and a term that differs leaves the silhouette lagging. That is why the two
+rem files live in one repository and build from one script.
+"%~dp0fxc.exe" /T fx_2_0 /Fo earlyz_wse2.fxo earlyz_wse2.fx
 popd
 pause

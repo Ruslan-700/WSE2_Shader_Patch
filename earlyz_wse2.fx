@@ -1,0 +1,178 @@
+// The depth pre-pass, rewritten.
+//
+// TaleWorlds never published earlyZ.fx - the pack that carried mbsrc.fx did not include it,
+// no module ships it. Only the compiled earlyz.fxo exists. So this is written from a
+// disassembly of that file, archived beside the project, and it is meant to be behaviourally
+// identical to it except for one addition.
+//
+// WHAT MUST NOT CHANGE, because the engine depends on all of it:
+//
+//   - the depth encoding, Pos.z * (1 / far_clip). Everything that reads the depth target -
+//     the ambient occlusion, the sun shafts, the depth of field, the soft waterline, the
+//     foam - decodes it that way.
+//   - the parameter names. The engine looks them up by name: far_clip, alpha_ref,
+//     earlyz_alphatest_texture, matViewProj, matWorldViewProj, matWorldArray.
+//   - the technique names, looked up the same way, and the sampler register s9.
+//   - the alpha test as a texkill against alpha_ref, which the engine sets to the very
+//     reference the frame is cut at.
+//   - the instancing path, and the thirty-two bone array.
+//
+// WHAT IS NEW: the wind. Since the foliage was let into this pass it has been written here
+// in its resting pose and drawn swaying, so the silhouette lags behind the bush and the
+// occlusion, the shafts and the focus all read it in the wrong place. The wind term here
+// must be the same expression as the one in mbsrc.fx, to the letter - a term that differs
+// even slightly leaves the silhouette lagging differently, which is worse than not having
+// it. The two files live in one repository and build from one script for that reason.
+//
+// This effect is called earlyz_wse2.fxo and overwrites nothing the game shipped, exactly as
+// mb_wse2_*.fxo does. A module's own earlyZ.fxo still wins over it.
+
+float4x4 matWorldViewProj;
+float4x4 matViewProj;
+float4x4 matWorldArray[32];
+float far_clip;
+float alpha_ref;
+
+// The wind, and only the wind, needs these - they are not in the stock effect at all. An
+// engine that does not know them leaves vWse2FloraWind at zero, and zero is no wind, so
+// this file still behaves as the stock one did.
+float4x4 matWorld;
+float time_var;
+float4 vWse2FloraWind = {0.0f, 0.0f, 0.0f, 0.0f};
+
+texture earlyz_alphatest_texture;
+
+sampler earlyz_alphatest_sampler : register(s9) = sampler_state
+{
+	Texture = earlyz_alphatest_texture;
+};
+
+struct VS_OUTPUT_EARLYZ
+{
+	float4 Pos   : POSITION;
+	float2 Tex0  : TEXCOORD0;
+	float  Depth : TEXCOORD1;
+};
+
+// Copied from mbsrc.fx and not adapted. If one of the two is ever touched the other has to
+// be touched with it, or the silhouette and the mesh part company.
+float3 calc_flora_wind(float2 world_xy, float weight)
+{
+	float2 phase = world_xy * vWse2FloraWind.z + time_var * vWse2FloraWind.w;
+
+	return float3(vWse2FloraWind.xy * float2(sin(phase.x), cos(phase.y * 0.5f)), 0.0f) * weight;
+}
+
+float4x4 build_instance_frame_matrix(float3 vInstanceData0, float3 vInstanceData1, float3 vInstanceData2, float3 vInstanceData3)
+{
+	const float3 position = vInstanceData0.xyz;
+	float3 frame_s = vInstanceData1;
+	float3 frame_f = vInstanceData2;
+	float3 frame_u = vInstanceData3;
+
+	float4x4 matWorldOfInstance = { float4(frame_s.x, frame_f.x, frame_u.x, position.x),
+									float4(frame_s.y, frame_f.y, frame_u.y, position.y),
+									float4(frame_s.z, frame_f.z, frame_u.z, position.z),
+									float4(0.0f, 0.0f, 0.0f, 1.0f) };
+
+	return matWorldOfInstance;
+}
+
+VS_OUTPUT_EARLYZ vs_earlyz(float4 vPosition : POSITION, float2 tc : TEXCOORD0)
+{
+	VS_OUTPUT_EARLYZ Out;
+
+	Out.Pos = mul(matWorldViewProj, vPosition);
+	Out.Depth = Out.Pos.z / far_clip;
+	Out.Tex0 = tc;
+	return Out;
+}
+
+// The same, and the wind on top. Its own technique rather than a branch in the one above,
+// because the weight arrives in COLOR1 and a mesh that is not foliage has no such channel
+// in its vertex declaration - asking for one it does not have is how a draw gets garbage.
+VS_OUTPUT_EARLYZ vs_earlyz_flora(float4 vPosition : POSITION, float2 tc : TEXCOORD0, float4 vWindWeight : COLOR1)
+{
+	VS_OUTPUT_EARLYZ Out;
+
+	// Added to the object space position and transformed afterwards, which is what mbsrc.fx
+	// does. Taking the world position first and displacing that would be tidier and would
+	// not match: on a rotated or scaled plant the two differ.
+	vPosition.xyz += calc_flora_wind(((float3)mul(matWorld, vPosition)).xy, vWindWeight.a);
+
+	Out.Pos = mul(matWorldViewProj, vPosition);
+	Out.Depth = Out.Pos.z / far_clip;
+	Out.Tex0 = tc;
+	return Out;
+}
+
+VS_OUTPUT_EARLYZ vs_earlyz_instanced(float4 vPosition : POSITION, float2 tc : TEXCOORD0,
+									 float3 vInstanceData0 : TEXCOORD1,
+									 float3 vInstanceData1 : TEXCOORD2,
+									 float3 vInstanceData2 : TEXCOORD3,
+									 float3 vInstanceData3 : TEXCOORD4)
+{
+	VS_OUTPUT_EARLYZ Out;
+
+	float4x4 matWorldOfInstance = build_instance_frame_matrix(vInstanceData0, vInstanceData1, vInstanceData2, vInstanceData3);
+	float4 vWorldPos = mul(matWorldOfInstance, float4(vPosition.xyz, 1.0f));
+
+	// No wind here, and that is not an omission: vs_flora_Instanced in mbsrc.fx does not
+	// apply it either, so instanced foliage does not sway in the frame. Adding it here would
+	// make the silhouette sway while the plant stood still - the very fault this file is
+	// written to cure, only the other way round.
+	Out.Pos = mul(matViewProj, vWorldPos);
+	Out.Depth = Out.Pos.z / far_clip;
+	Out.Tex0 = tc;
+	return Out;
+}
+
+VS_OUTPUT_EARLYZ vs_earlyz_skinned(float4 vPosition : POSITION, float2 tc : TEXCOORD0,
+								   float4 vBlendWeights : BLENDWEIGHT, float4 vBlendIndices : BLENDINDICES)
+{
+	VS_OUTPUT_EARLYZ Out;
+
+	float4 vObjectPos = mul(matWorldArray[vBlendIndices.x], vPosition) * vBlendWeights.x
+					  + mul(matWorldArray[vBlendIndices.y], vPosition) * vBlendWeights.y
+					  + mul(matWorldArray[vBlendIndices.z], vPosition) * vBlendWeights.z
+					  + mul(matWorldArray[vBlendIndices.w], vPosition) * vBlendWeights.w;
+
+	Out.Pos = mul(matWorldViewProj, vObjectPos);
+	Out.Depth = Out.Pos.z / far_clip;
+	Out.Tex0 = tc;
+	return Out;
+}
+
+float4 ps_earlyz_solid(VS_OUTPUT_EARLYZ In) : COLOR
+{
+	return In.Depth;
+}
+
+float4 ps_earlyz_alphatested(VS_OUTPUT_EARLYZ In) : COLOR
+{
+	// texkill, which is what the stock effect does: the whole pixel goes, depth included,
+	// so a leaf writes no depth where its texture is transparent.
+	clip(tex2D(earlyz_alphatest_sampler, In.Tex0).a - alpha_ref);
+	return In.Depth;
+}
+
+#define EARLYZ_TECHNIQUE(name, vs, ps) \
+	technique name \
+	{ \
+		pass P0 \
+		{ \
+			VertexShader = compile vs_2_0 vs(); \
+			PixelShader = compile ps_2_0 ps(); \
+		} \
+	}
+
+EARLYZ_TECHNIQUE(earlyz_normal_solid_shader,                  vs_earlyz,           ps_earlyz_solid)
+EARLYZ_TECHNIQUE(earlyz_normal_solid_shader_Instanced,        vs_earlyz_instanced, ps_earlyz_solid)
+EARLYZ_TECHNIQUE(earlyz_normal_alphatested_shader,            vs_earlyz,           ps_earlyz_alphatested)
+EARLYZ_TECHNIQUE(earlyz_normal_alphatested_shader_Instanced,  vs_earlyz_instanced, ps_earlyz_alphatested)
+EARLYZ_TECHNIQUE(earlyz_skinned_solid_shader,                 vs_earlyz_skinned,   ps_earlyz_solid)
+EARLYZ_TECHNIQUE(earlyz_skinned_alphatested_shader,           vs_earlyz_skinned,   ps_earlyz_alphatested)
+
+// The one addition, under a name of its own so that an engine which knows nothing of it
+// simply does not find it and keeps using the alphatested technique above.
+EARLYZ_TECHNIQUE(earlyz_wse2_flora_shader,                    vs_earlyz_flora,     ps_earlyz_alphatested)
