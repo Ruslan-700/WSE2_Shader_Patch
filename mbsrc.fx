@@ -214,9 +214,11 @@
 // the same number the vertex shader used to hand over. The other structures keep their
 // own field - they have nothing to spend the slot on.
 #if defined (SHADER_MODEL_3)
-	#define STANDART_SHADOW_TEXEL_POS(In)	((In).ShadowTexCoord.xy * fShadowMapSize)
+	#define STANDART_SHADOW_COORD(In)				standart_shadow_coord((In).WorldPos)
+	#define STANDART_SHADOW_TEXEL_POS(In, coord)	((coord).xy * fShadowMapSize)
 #else
-	#define STANDART_SHADOW_TEXEL_POS(In)	((In).ShadowTexelPos)
+	#define STANDART_SHADOW_COORD(In)				((In).ShadowTexCoord)
+	#define STANDART_SHADOW_TEXEL_POS(In, coord)	((In).ShadowTexelPos)
 #endif
 
 // The world normal, for the same structure, assembled from the three components the
@@ -517,10 +519,14 @@
 	//
 	// t0.w is the strength, and zero there is no sky - which is what an engine that never
 	// heard of this sends, and what the engine itself sends at night and indoors.
-	float4 vWse2SkyCube[9] = {
+	//
+	// The tenth entry belongs to the reflection rather than the ambient: xyz is one over
+	// the cube's own average, per channel, and w the strength. Zero there is no reflection.
+	float4 vWse2SkyCube[10] = {
 		{0.0f, 0.0f, 0.0f, 0.0f}, {0.0f, 0.0f, 0.0f, 0.0f}, {0.0f, 0.0f, 0.0f, 0.0f},
 		{0.0f, 0.0f, 0.0f, 0.0f}, {0.0f, 0.0f, 0.0f, 0.0f}, {0.0f, 0.0f, 0.0f, 0.0f},
-		{0.0f, 0.0f, 0.0f, 0.0f}, {0.0f, 0.0f, 0.0f, 0.0f}, {0.0f, 0.0f, 0.0f, 0.0f}};
+		{0.0f, 0.0f, 0.0f, 0.0f}, {0.0f, 0.0f, 0.0f, 0.0f}, {0.0f, 0.0f, 0.0f, 0.0f},
+		{0.0f, 0.0f, 0.0f, 0.0f}};
 	// The sky cube on its own, as the multiplier it is: mid grey is one, brighter is where
 	// the cube lifts the ambient and darker where it lowers it. A view of the ambient
 	// itself would be useless here - that lesson cost the reflected ambient a whole
@@ -530,6 +536,11 @@
 	// at device restore and replaceable by a module with its own wse2_foam.dds. Only the
 	// alpha is read - foam has no colour of its own, it returns the light that falls on it.
 	texture foam_texture;
+	// Six faces of sky, rendered from the scene's own dome at load, and the same render the
+	// ambient's nine numbers are projected from. Never cubic_texture: that one is bound per
+	// material to a mesh's own environment map, and writing the engine's sky into it would
+	// take that control away from every mod using it - the mistake vWaveInfo made once.
+	texture sky_cube_texture;
 	// The threshold the alpha test is about to cut at, as the shader sees it: zero to one,
 	// and zero when there is nothing to sharpen. The engine sends the reference it just put
 	// in D3DRS_ALPHAREF, so the crossing the sharpening keeps is the one that would have
@@ -793,6 +804,19 @@ sampler BloodSplatSampler : register(fx_ClampedTextureSampler_RegisterS) = sampl
 	// Without this the decal has no mip filter at all, and at the fifty metres it now
 	// reaches a tile is a few pixels across - the droplets crawl as the camera moves.
 	MipFilter = LINEAR;
+};
+
+// The baked sky, on the register DiffuseTextureSamplerNoWrap holds - declared in every
+// branch above and sampled by nothing at all, so this shares a slot with no one. The
+// material's own environment cube stays on s6 and is untouched.
+sampler SkyCubeSampler : register(fx_DiffuseTextureSamplerNoWrap_RegisterS) = sampler_state
+{
+	Texture = sky_cube_texture;
+	AddressU = CLAMP;
+	AddressV = CLAMP;
+	AddressW = CLAMP;
+	MinFilter = LINEAR;
+	MagFilter = LINEAR;
 };
 #endif
 
@@ -1175,6 +1199,30 @@ float blood_coverage(float3 bindPos)
 #endif
 
 float rglSquare(float x) { return x * x; }
+
+#if defined (SHADER_MODEL_3)
+// The sun's shadow coordinates, worked out from the world position instead of carried.
+//
+// They were never anything else: a uniform matrix times the position, which is a pure
+// function of the two and so belongs wherever it is cheapest. Carrying them cost a whole
+// interpolator register in a structure that is at ten of ten, and the world position that
+// takes its place is wanted by three things at once, while these are wanted by one.
+float4 standart_shadow_coord(float4 worldPos)
+{
+	float4 shadowPos = mul(matSunViewProj, float4(worldPos.xyz, 1.0f));
+
+	// Only the lookup is rebuilt here. The depth stays as the vertex shader left it, in w,
+	// and that split is not caution - it was measured: deriving the depth per pixel as
+	// well made the edge of every shadow shimmer. An error of a fraction of a texel in xy
+	// moves the sample and nobody sees it, while the same error in the depth flips the
+	// comparison the bias is tuned against, and on a surface nearly edge-on to the sun
+	// that comparison is already on a knife edge. The compiler drops the rows it does not
+	// need, so this costs two dot products rather than four.
+	shadowPos.z = worldPos.w;
+	shadowPos.w = 1.0f;
+	return shadowPos;
+}
+#endif
 
 #if defined (SHADER_MODEL_3)
 // How much more, or less, light this surface gets from the sky than a surface at the same
@@ -4104,7 +4152,16 @@ struct VS_OUTPUT_STANDART
 	#ifndef USE_LIGHTING_PASS 
 	float4 PointLightDir		: TEXCOORD3;
 	#endif
+#if defined (SHADER_MODEL_3)
+	// The world position, and in w the sun's depth. Shader model 2 carries the whole
+	// shadow coordinate here, which is all this register was ever for; the lookup half of
+	// it is a uniform matrix times this position and the pixel shader works that out
+	// itself, which is what frees the other three components. The depth half stays - see
+	// standart_shadow_coord, where the measurement is.
+	float4 WorldPos				: TEXCOORD4;
+#else
 	float4 ShadowTexCoord		: TEXCOORD4;
+#endif
 #if defined (SHADER_MODEL_3)
 	// The specular of the point lights, which under shader model 2 has to ride inside
 	// ShadowTexCoord and is therefore only available where that is free, indoors.
@@ -4291,17 +4348,28 @@ VS_OUTPUT_STANDART vs_main_standart (uniform const int PcfMode, uniform const bo
 
 	
 
+#if defined (SHADER_MODEL_3)
+	// The world position, which the pixel shader turns into the sun's lookup when it wants
+	// it. Written whatever the shadow mode, because more than the sun asks for it. The
+	// sun's depth rides in w: see standart_shadow_coord for why that half stays here.
+	Out.WorldPos.xyz = vWorldPos.xyz;
+
+	{
+		float4 sunPos = mul(matSunViewProj, vWorldPos);
+
+		Out.WorldPos.w = sunPos.z / sunPos.w;
+	}
+#else
 	if (PcfMode != PCF_NONE)
 	{
 		float4 ShadowPos = mul(matSunViewProj, vWorldPos);
 		Out.ShadowTexCoord = ShadowPos;
 		Out.ShadowTexCoord.z /= ShadowPos.w;
 		Out.ShadowTexCoord.w = 1.0f;
-#if !defined (SHADER_MODEL_3)
 		Out.ShadowTexelPos = Out.ShadowTexCoord * fShadowMapSize;
-#endif
 		//shadow mapping variables end
 	}
+#endif
 	
 	//apply fog
 	float3 P = mul(matWorldView, vObjectPos); //position in view space
@@ -4472,17 +4540,28 @@ VS_OUTPUT_STANDART vs_main_standart_Instanced (uniform const int PcfMode, unifor
 	Out.VertexColor.a *= vMaterialColor.a;
 	
 
+#if defined (SHADER_MODEL_3)
+	// The world position, which the pixel shader turns into the sun's lookup when it wants
+	// it. Written whatever the shadow mode, because more than the sun asks for it. The
+	// sun's depth rides in w: see standart_shadow_coord for why that half stays here.
+	Out.WorldPos.xyz = vWorldPos.xyz;
+
+	{
+		float4 sunPos = mul(matSunViewProj, vWorldPos);
+
+		Out.WorldPos.w = sunPos.z / sunPos.w;
+	}
+#else
 	if (PcfMode != PCF_NONE)
 	{
 		float4 ShadowPos = mul(matSunViewProj, vWorldPos);
 		Out.ShadowTexCoord = ShadowPos;
 		Out.ShadowTexCoord.z /= ShadowPos.w;
 		Out.ShadowTexCoord.w = 1.0f;
-#if !defined (SHADER_MODEL_3)
 		Out.ShadowTexelPos = Out.ShadowTexCoord * fShadowMapSize;
-#endif
 		//shadow mapping variables end
 	}
+#endif
 	
 	//apply fog
 	float3 P = mul(matView, vWorldPos); //position in view space
@@ -4516,10 +4595,14 @@ PS_OUTPUT ps_main_standart ( VS_OUTPUT_STANDART In, uniform const int PcfMode,
 	float sun_amount = 1;
 	if (PcfMode != PCF_NONE)
 	{
+		// Once, into a local: under shader model 3 this is a transform rather than a read
+		// from an interpolator, and both of the branches below ask for it.
+		float4 shadow_coord = STANDART_SHADOW_COORD(In);
+
 		if((PcfMode == PCF_NVIDIA) || HAVE_ROOM_FOR(ps2x))	//shadows keep a little ambient instead of going to black
-			sun_amount = 0.05f + GetSunAmount(PcfMode, In.ShadowTexCoord, STANDART_SHADOW_TEXEL_POS(In));
+			sun_amount = 0.05f + GetSunAmount(PcfMode, shadow_coord, STANDART_SHADOW_TEXEL_POS(In, shadow_coord));
 		else
-			sun_amount = GetSunAmount(PcfMode, In.ShadowTexCoord, STANDART_SHADOW_TEXEL_POS(In));
+			sun_amount = GetSunAmount(PcfMode, shadow_coord, STANDART_SHADOW_TEXEL_POS(In, shadow_coord));
 	}
 		
 	//define ambient term:
@@ -4649,6 +4732,32 @@ PS_OUTPUT ps_main_standart ( VS_OUTPUT_STANDART In, uniform const int PcfMode,
 			float3 vSkyHalf = normalize( In.ViewDir + ((use_bumpmap) ? In.SkyLightDir : -vSkyLightDir) );
 
 			sky_specular = (specColor * vSkyLightColor * pow( saturate(dot(vSkyHalf, normal)), fMaterialPower * SKY_SPECULAR_POWER_SCALE )).rgb;
+
+			// And which way it is pointing, where the engine has baked the sky. The lobe
+			// above says how much sky this surface catches; the cube says what that sky
+			// looks like in the direction the surface actually mirrors, which is the whole
+			// difference between a helmet that reads as metal and one that reads as grey
+			// paint.
+			//
+			// This multiplies rather than adds, and the cube arrives divided by its own
+			// average, so the highlight receives the same light on average as the flat sky
+			// it replaces. Only the contrast is new - no energy and no number by eye.
+			//
+			// The ambient reads the same sky as nine spherical harmonic terms instead, and
+			// that is not duplication but the difference between the two questions: a dull
+			// surface integrates the whole hemisphere and must not show a cloud, a mirror
+			// shows one direction and must.
+			if (vWse2SkyCube[9].w > 0.0f)
+			{
+				float3 worldView = normalize(vCameraPos.xyz - In.WorldPos.xyz);
+				float3 worldReflect = reflect(-worldView, normalize(worldNormal));
+				// Mirrored in x like everything that reads this cube: its addressing is
+				// left handed and this world is not.
+				float3 mirrored = texCUBE(SkyCubeSampler, float3(-worldReflect.x, worldReflect.yz)).rgb * vWse2SkyCube[9].xyz;
+
+				sky_specular *= lerp(1.0f, mirrored, vWse2SkyCube[9].w);
+			}
+
 			fSpecular.rgb += sky_specular;
 		}
 #endif
@@ -4748,7 +4857,9 @@ PS_OUTPUT ps_main_standart_old_good( VS_OUTPUT_STANDART In, uniform const int Pc
 	float sun_amount = 1;
 	if (PcfMode != PCF_NONE)
 	{
-		sun_amount = 0.03f + GetSunAmount(PcfMode, In.ShadowTexCoord, STANDART_SHADOW_TEXEL_POS(In));
+		float4 shadow_coord = STANDART_SHADOW_COORD(In);
+
+		sun_amount = 0.03f + GetSunAmount(PcfMode, shadow_coord, STANDART_SHADOW_TEXEL_POS(In, shadow_coord));
 	}
 
 	float3 normal = (2.0f * tex2D(NormalTextureSampler, In.Tex0.xy) - 1.0f);
@@ -5522,16 +5633,27 @@ VS_OUTPUT_STANDART vs_main_standart_face_mod (uniform const int PcfMode,
 	}
 	
 
+#if defined (SHADER_MODEL_3)
+	// The world position, which the pixel shader turns into the sun's lookup when it wants
+	// it. Written whatever the shadow mode, because more than the sun asks for it. The
+	// sun's depth rides in w: see standart_shadow_coord for why that half stays here.
+	Out.WorldPos.xyz = vWorldPos.xyz;
+
+	{
+		float4 sunPos = mul(matSunViewProj, vWorldPos);
+
+		Out.WorldPos.w = sunPos.z / sunPos.w;
+	}
+#else
 	if (PcfMode != PCF_NONE)
 	{
 		float4 ShadowPos = mul(matSunViewProj, vWorldPos);
 		Out.ShadowTexCoord = ShadowPos;
 		Out.ShadowTexCoord.z /= ShadowPos.w;
 		Out.ShadowTexCoord.w = 1.0f;
-#if !defined (SHADER_MODEL_3)
 		Out.ShadowTexelPos = Out.ShadowTexCoord * fShadowMapSize;
-#endif
 	}
+#endif
 
 	if(use_bumpmap) {
 		Out.SunLightDir.xyz = normalize(mul(TBNMatrix, -vSunDir));
@@ -5613,7 +5735,9 @@ PS_OUTPUT ps_main_standart_face_mod( VS_OUTPUT_STANDART In, uniform const int Pc
 	float sun_amount = 1;
 	if (PcfMode != PCF_NONE)
 	{
-		sun_amount = GetSunAmount(PcfMode, In.ShadowTexCoord, STANDART_SHADOW_TEXEL_POS(In));
+		float4 shadow_coord = STANDART_SHADOW_COORD(In);
+
+		sun_amount = GetSunAmount(PcfMode, shadow_coord, STANDART_SHADOW_TEXEL_POS(In, shadow_coord));
 	}
 	
 	if(use_bumpmap)
