@@ -846,15 +846,27 @@ float GetSunAmount(uniform const int PcfMode, float4 ShadowTexCoord, float2 Shad
 			// also the widest spacing that tiles - beyond it the taps leave gaps, and the
 			// gradient starts to show steps - so the engine only ever asks for less, which
 			// overlaps them and narrows the footprint smoothly down to a single tap.
+			//
+			// Weighted as a triangle, and that weighting is the whole of the shimmer that
+			// was reported at the edge of a shadow. Tiling the taps settles coverage, which
+			// is what the spacing was chosen for, but averaging them is a box filter: its
+			// value is continuous and its slope is not, so as the camera moves a pixel
+			// crosses the box's edge and the penumbra steps. The manual path below has
+			// always weighted its taps; this is the one that runs wherever there are depth
+			// textures, and it did not. Nine multiplies, no new fetches, same footprint -
+			// and convolved with the bilinear tent inside each tap it comes out smooth.
+			const float3 pcfWeights = float3(1.0f, 2.0f, 1.0f);
+
 			sun_amount = 0.0f;
 
 			[unroll] for (int y = -1; y <= 1; ++y)
 			{
 				[unroll] for (int x = -1; x <= 1; ++x)
-					sun_amount += tex2Dproj(ShadowmapTextureSampler, ShadowTexCoord + float4(float2(x, y) * vShadowMapSoftTexels * fShadowMapNextPixel, 0.0f, 0.0f)).r;
+					sun_amount += tex2Dproj(ShadowmapTextureSampler, ShadowTexCoord + float4(float2(x, y) * vShadowMapSoftTexels * fShadowMapNextPixel, 0.0f, 0.0f)).r
+						* (pcfWeights[x + 1] * pcfWeights[y + 1]);
 			}
 
-			sun_amount *= 1.0f / 9.0f;
+			sun_amount *= 1.0f / 16.0f;
 		}
 		else
 #endif
