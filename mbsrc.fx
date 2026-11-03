@@ -1356,6 +1356,40 @@ float get_sky_cube_roughness()
 	// fSkyCubeTransition. Uniform throughout, so D3DX works it out once on the processor.
 	return saturate(max(sqrt(2.0f / (fMaterialPower + 2.0f)) * fSkyReflectionBlur, fSkyCubeTransition));
 }
+
+// The place in the mirror, in the scale of the picture it replaces.
+//
+// What it replaces is earthenvmap, and it is worth saying what that is: a blurred photograph
+// of a Native village - its trees, its palisade, its path - pasted on a sphere map built in
+// VIEW space, so it does not move when the blade turns and it shows a place the player has
+// never been. Nine of the ten copies found in third party modules are that same photograph
+// recoloured (correlation 0.995 to 1.000 against stock), and of the three modules WSE2
+// supports none ships one at all: for Native, Napoleonic Wars and Viking Conquest the slot
+// always holds the stock village.
+//
+// So the cube takes its place - its own colour and its own contrast, at the LEVEL the picture
+// had. Two things make that exact rather than fitted. The level is the picture's own average,
+// read from its coarsest mip, so a module that wanted a dark environment or a golden one
+// keeps precisely as much light on its blades as it asked for and only the content changes -
+// the same bargain the ambient and the sky highlight strike. And the cube's mean is divided
+// out at unit brightness rather than per channel, which is what keeps its hue: the cube
+// arrives divided by its average in each channel, and using it as it comes would hand back a
+// sunset as neutral grey.
+//
+// At strength zero this is the stock texture, texel for texel, without a branch of its own -
+// which is also what an interior with no bake, a night too dark to read and the frame after a
+// device reset get.
+float3 mirror_the_place(float3 picture, float3 pictureLevel, float3 worldReflect)
+{
+	float3 mirrored = get_sky_cube_reflection(worldReflect, get_sky_cube_roughness());
+	// Uniform throughout, so the reciprocal, the dot and the divide are worked out once on
+	// the processor and cost the shader nothing.
+	float3 cubeMean = 1.0f / vWse2SkyCube[9].xyz;
+	float3 hue = cubeMean / dot(cubeMean, 1.0f / 3.0f);
+
+	return lerp(picture, mirrored * hue * dot(pictureLevel, 1.0f / 3.0f), vWse2SkyCube[9].w);
+}
+
 #endif
 
 float4 get_ambientTerm( int ambientTermType, float3 normal, float3 DirToSky, float sun_amount,
@@ -3825,31 +3859,52 @@ PS_OUTPUT ps_envmap_specular(VS_OUTPUT_ENVMAP_SPECULAR In, uniform const int Pcf
 	float3 envColor = tex2D(EnvTextureSampler, In.Tex0.zw).rgb;
 
 #if defined (SHADER_MODEL_3)
-	// Under the sky this scene actually has. The picture in earthenvmap is a blurred
-	// village with its own trees and ground, and that is worth keeping - so the baked sky
-	// multiplies it rather than replacing it, the same bargain the sky highlight strikes.
-	// Divided by its own average, so a blade receives the same light on average as before
-	// and only gains the contrast: brighter where the real sky is bright, and moving as
-	// the blade turns, which the view space sphere map cannot do at all.
+	// The place this blade is actually in, instead of the village painted on the sphere map.
+	// Began as a multiplier on that picture, which was the right bargain while there was one
+	// probe in the middle of the scene - the picture was a place, ours was an average of the
+	// whole map, and trading the first for the second was no trade. With a probe near the
+	// camera, and one in every room since interiors began baking, what the cube holds IS
+	// where the owner of the blade stands, and the painted village has nothing left to say.
 	if (vWse2SkyCube[9].w > 0.0f)
 	{
-		float3 skyReflect = normalize(In.WorldReflect);
-		// Mirrored in x like everything that reads this cube: its addressing is left
-		// handed and this world is not.
-		float3 mirrored = get_sky_cube_reflection(skyReflect, get_sky_cube_roughness());
+		// The picture's own average, which is its coarsest mip: the stock texture is 256
+		// square with a full chain to one by one, and level fifteen clamps to the smallest
+		// level whatever size a module uses. It needs the mip filter on -
+		// iEnvironmentMapMipFilter, linear by default - and with it off this reads the texel
+		// itself, which is the modulation this replaced rather than anything broken.
+		float3 pictureLevel = tex2Dlod(EnvTextureSampler, float4(In.Tex0.zw, 0.0f, 15.0f)).rgb;
 
-		envColor *= lerp(1.0f, mirrored, vWse2SkyCube[9].w);
+		envColor = mirror_the_place(envColor, pictureLevel, In.WorldReflect);
 	}
 
-	// And then the air, which REPLACES rather than multiplies, because here the sphere map
-	// is the reflection itself and not a multiplier on one. A blade under water should show
-	// the murk and not a painted village cooled by it; a blade in thick haze should show the
-	// haze. This is not the substitution that waits for a grid of probes - that one is about
-	// WHERE the reflection comes from, and fog has no place to come from.
+	// And then the air, at its own strength, because what is in envColor is the reflection
+	// itself and not a multiplier on one. A blade under water shows the murk rather than a
+	// village cooled by it; a blade in thick haze shows the haze. Note it is NOT divided by
+	// the cube's average the way fog_the_mirror divides it for armour: there the cube
+	// multiplies a highlight and the fog has to arrive in that same scale, here the mirror
+	// holds a picture and the fog is a picture too.
 	//
 	// Outside the test above on purpose: the fog is worth having even in the frame after a
 	// device reset, where the cube is gone and its strength is zero.
 	envColor = lerp(envColor, vWse2SkyFog.rgb, vWse2SkyFog.a);
+
+	// Whether the mirror reaches the blade at all, which cannot be settled by looking at a
+	// weapon in the frame. The term is worth a few per cent of a lit pixel: envColor carries
+	// the average of the picture it replaced, about 0.17, and it is multiplied by a specular
+	// map that reads 0.2 to 0.5 over a blade and by the light on it. So here everything else
+	// goes black and what is left is envColor itself - at fSkyReflection zero the painted
+	// village, at one the place its owner is standing in, and beside each other those two
+	// are not subtle. Also the only way to see that the reflection TURNS with the weapon,
+	// the sphere map it replaced having been glued to the screen.
+	//
+	// The quantity rather than the difference, unlike the ambient's view next door, and for
+	// the same reason: here the quantity IS a picture, and whether it is the right picture is
+	// the whole question. For looking, not for playing.
+	if (bSkyAmbientCubeDebug)
+	{
+		Output.RGBColor = float4(envColor, 1.0f);
+		return Output;
+	}
 #endif
 	
 	// Compute normal dot half for specular light
@@ -3913,31 +3968,52 @@ PS_OUTPUT ps_envmap_specular_singlespec(VS_OUTPUT_ENVMAP_SPECULAR In, uniform co
 	float3 envColor = tex2D(EnvTextureSampler, In.Tex0.zw).rgb;
 
 #if defined (SHADER_MODEL_3)
-	// Under the sky this scene actually has. The picture in earthenvmap is a blurred
-	// village with its own trees and ground, and that is worth keeping - so the baked sky
-	// multiplies it rather than replacing it, the same bargain the sky highlight strikes.
-	// Divided by its own average, so a blade receives the same light on average as before
-	// and only gains the contrast: brighter where the real sky is bright, and moving as
-	// the blade turns, which the view space sphere map cannot do at all.
+	// The place this blade is actually in, instead of the village painted on the sphere map.
+	// Began as a multiplier on that picture, which was the right bargain while there was one
+	// probe in the middle of the scene - the picture was a place, ours was an average of the
+	// whole map, and trading the first for the second was no trade. With a probe near the
+	// camera, and one in every room since interiors began baking, what the cube holds IS
+	// where the owner of the blade stands, and the painted village has nothing left to say.
 	if (vWse2SkyCube[9].w > 0.0f)
 	{
-		float3 skyReflect = normalize(In.WorldReflect);
-		// Mirrored in x like everything that reads this cube: its addressing is left
-		// handed and this world is not.
-		float3 mirrored = get_sky_cube_reflection(skyReflect, get_sky_cube_roughness());
+		// The picture's own average, which is its coarsest mip: the stock texture is 256
+		// square with a full chain to one by one, and level fifteen clamps to the smallest
+		// level whatever size a module uses. It needs the mip filter on -
+		// iEnvironmentMapMipFilter, linear by default - and with it off this reads the texel
+		// itself, which is the modulation this replaced rather than anything broken.
+		float3 pictureLevel = tex2Dlod(EnvTextureSampler, float4(In.Tex0.zw, 0.0f, 15.0f)).rgb;
 
-		envColor *= lerp(1.0f, mirrored, vWse2SkyCube[9].w);
+		envColor = mirror_the_place(envColor, pictureLevel, In.WorldReflect);
 	}
 
-	// And then the air, which REPLACES rather than multiplies, because here the sphere map
-	// is the reflection itself and not a multiplier on one. A blade under water should show
-	// the murk and not a painted village cooled by it; a blade in thick haze should show the
-	// haze. This is not the substitution that waits for a grid of probes - that one is about
-	// WHERE the reflection comes from, and fog has no place to come from.
+	// And then the air, at its own strength, because what is in envColor is the reflection
+	// itself and not a multiplier on one. A blade under water shows the murk rather than a
+	// village cooled by it; a blade in thick haze shows the haze. Note it is NOT divided by
+	// the cube's average the way fog_the_mirror divides it for armour: there the cube
+	// multiplies a highlight and the fog has to arrive in that same scale, here the mirror
+	// holds a picture and the fog is a picture too.
 	//
 	// Outside the test above on purpose: the fog is worth having even in the frame after a
 	// device reset, where the cube is gone and its strength is zero.
 	envColor = lerp(envColor, vWse2SkyFog.rgb, vWse2SkyFog.a);
+
+	// Whether the mirror reaches the blade at all, which cannot be settled by looking at a
+	// weapon in the frame. The term is worth a few per cent of a lit pixel: envColor carries
+	// the average of the picture it replaced, about 0.17, and it is multiplied by a specular
+	// map that reads 0.2 to 0.5 over a blade and by the light on it. So here everything else
+	// goes black and what is left is envColor itself - at fSkyReflection zero the painted
+	// village, at one the place its owner is standing in, and beside each other those two
+	// are not subtle. Also the only way to see that the reflection TURNS with the weapon,
+	// the sphere map it replaced having been glued to the screen.
+	//
+	// The quantity rather than the difference, unlike the ambient's view next door, and for
+	// the same reason: here the quantity IS a picture, and whether it is the right picture is
+	// the whole question. For looking, not for playing.
+	if (bSkyAmbientCubeDebug)
+	{
+		Output.RGBColor = float4(envColor, 1.0f);
+		return Output;
+	}
 #endif
 	
 	// Compute normal dot half for specular light
