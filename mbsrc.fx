@@ -546,6 +546,16 @@
 	// it would have jumped and comes back as the terms arrive. The whole roughness
 	// expression is uniform, so this costs nothing per pixel.
 	float fSkyCubeTransition = 0.0f;
+	// How wide the sky's own highlight is, as a fraction of the material's exponent. The
+	// hemisphere is a broad source, so a quarter was the number this started with - but
+	// once the baked cube began multiplying this term, the width stopped being a matter of
+	// taste. A narrow lobe keeps the whole of the cube's content inside its own footprint,
+	// and what should be a reflection then reads as a second picture pasted beside the
+	// sun's glint, with an edge of its own. Make it wide and the lobe approaches one
+	// everywhere, so the same expression becomes specular map times sky colour times what
+	// the cube holds in the mirrored direction - which IS a reflection, reached by turning
+	// a number rather than by adding a term. The level stays the engine's either way.
+	float fSkySpecularPower = 0.25f;
 	// The air between a surface and whatever it reflects: rgb is the fog's own colour and
 	// w how far towards it the reflection has gone. Zero in w is
 	// clear air, and that is what an engine which never heard of this sends.
@@ -4900,7 +4910,7 @@ PS_OUTPUT ps_main_standart ( VS_OUTPUT_STANDART In, uniform const int PcfMode,
 		{
 			float3 vSkyHalf = normalize( In.ViewDir + ((use_bumpmap) ? In.SkyLightDir : -vSkyLightDir) );
 
-			sky_specular = (specColor * vSkyLightColor * pow( saturate(dot(vSkyHalf, normal)), fMaterialPower * SKY_SPECULAR_POWER_SCALE )).rgb;
+			sky_specular = (specColor * vSkyLightColor * pow( saturate(dot(vSkyHalf, normal)), fMaterialPower * fSkySpecularPower )).rgb;
 
 			// And which way it is pointing, where the engine has baked the sky. The lobe
 			// above says how much sky this surface catches; the cube says what that sky
