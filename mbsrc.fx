@@ -535,6 +535,11 @@
 	// How much of a surface's own roughness is believed when it reflects the sky. Zero
 	// reflects sharply whatever the material says, which is what this did before.
 	float fSkyReflectionBlur = 0.0f;
+	// Which mip level of the sky cube carries the lobe the engine filtered. It follows the
+	// face size - the second level at the default 64, the third at 128 - so the engine sends
+	// it rather than leaving the shader to guess. Two is the guess for an engine that does
+	// not send it, which is right wherever the face is left alone.
+	float fSkyCubeLobeLevel = 2.0f;
 	// How much the weapon's environment term stands on its own as a reflection instead of
 	// being a picture lit by whatever light falls on the blade. Zero is retail behaviour to
 	// the bit. See the comment where it is used - the attenuation it undoes was protection
@@ -1305,12 +1310,12 @@ float3 get_sky_cube_shape(float3 worldNormal)
 #endif
 
 #if defined (SHADER_MODEL_3)
-// Where the lobe sits on the roughness scale, and which level of the cube carries it. The
-// engine filters the bottom level at a Phong exponent of twenty and builds three levels, and
-// the shader turns an exponent into a roughness as sqrt(2 / (p + 2)). Two numbers shared with
-// the engine, and this is the half of them that has to agree.
+// Where the lobe sits on the roughness scale: the engine filters the bottom level of the
+// chain at a Phong exponent of twenty, and the shader turns an exponent into a roughness as
+// sqrt(2 / (p + 2)). One number shared with the engine, and this is the half of it that has
+// to agree; which LEVEL that bottom is arrives in fSkyCubeLobeLevel, because it follows the
+// face size.
 #define SKY_CUBE_LOBE_ROUGHNESS 0.3015f
-#define SKY_CUBE_LOBE_LEVEL 2.0f
 
 // What the sky looks like to a mirror of a given roughness, as a multiplier around one.
 //
@@ -1341,7 +1346,7 @@ float3 get_sky_cube_reflection(float3 reflectDir, float roughness)
 	// ruinous under a sharp one: a night sky averages 0.04 with the moon at 0.98, so any
 	// facet catching the moon came back twenty four times too bright. Uniform, so the divide
 	// is done once on the processor.
-	float lobeLevel = saturate(roughness / SKY_CUBE_LOBE_ROUGHNESS) * SKY_CUBE_LOBE_LEVEL;
+	float lobeLevel = saturate(roughness / SKY_CUBE_LOBE_ROUGHNESS) * fSkyCubeLobeLevel;
 	float3 sharp = texCUBElod(SkyCubeSampler, float4(mirrored, lobeLevel)).rgb * vWse2SkyCube[9].xyz;
 
 	if (roughness <= 0.0f)
