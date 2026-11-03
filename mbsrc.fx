@@ -580,6 +580,8 @@
 	// ambient's nine numbers are projected from. Never cubic_texture: that one is bound per
 	// material to a mesh's own environment map, and writing the engine's sky into it would
 	// take that control away from every mod using it - the mistake vWaveInfo made once.
+	// The baked sky, with a mip chain the engine built itself: the faces on the top level and
+	// a lobe at the bottom. See get_sky_cube_reflection for what the levels mean.
 	texture sky_cube_texture;
 	// The threshold the alpha test is about to cut at, as the shader sees it: zero to one,
 	// and zero when there is nothing to sharpen. The engine sends the reference it just put
@@ -1303,6 +1305,13 @@ float3 get_sky_cube_shape(float3 worldNormal)
 #endif
 
 #if defined (SHADER_MODEL_3)
+// Where the lobe sits on the roughness scale, and which level of the cube carries it. The
+// engine filters the bottom level at a Phong exponent of twenty and builds three levels, and
+// the shader turns an exponent into a roughness as sqrt(2 / (p + 2)). Two numbers shared with
+// the engine, and this is the half of them that has to agree.
+#define SKY_CUBE_LOBE_ROUGHNESS 0.3015f
+#define SKY_CUBE_LOBE_LEVEL 2.0f
+
 // What the sky looks like to a mirror of a given roughness, as a multiplier around one.
 //
 // A polished surface reflects a POINT of the sky; a rough one reflects a patch, and the
@@ -1320,7 +1329,20 @@ float3 get_sky_cube_reflection(float3 reflectDir, float roughness)
 {
 	float3 n = normalize(reflectDir);
 	// The mirror in x, as everywhere the cube is read: the faces were written through it.
-	float3 sharp = texCUBE(SkyCubeSampler, float3(-n.x, n.yz)).rgb * vWse2SkyCube[9].xyz;
+	float3 mirrored = float3(-n.x, n.yz);
+	// Which level of the cube this material reflects from, asked for by name rather than left
+	// to the derivatives. The top level is the faces as they were rendered - a pinhole - and
+	// the bottom one is them filtered to a lobe of fifteen degrees; the hardware blends
+	// between the two for anything in between, which is what a chain is for.
+	//
+	// This is the level the range was missing. A pinhole and a hemisphere were the only two
+	// things to interpolate between, so a polished blade - fourteen degrees of lobe at power
+	// thirty - took three quarters of a POINT sample. Invisible under a smooth sky and
+	// ruinous under a sharp one: a night sky averages 0.04 with the moon at 0.98, so any
+	// facet catching the moon came back twenty four times too bright. Uniform, so the divide
+	// is done once on the processor.
+	float lobeLevel = saturate(roughness / SKY_CUBE_LOBE_ROUGHNESS) * SKY_CUBE_LOBE_LEVEL;
+	float3 sharp = texCUBElod(SkyCubeSampler, float4(mirrored, lobeLevel)).rgb * vWse2SkyCube[9].xyz;
 
 	if (roughness <= 0.0f)
 		return sharp;
@@ -1336,8 +1358,14 @@ float3 get_sky_cube_reflection(float3 reflectDir, float roughness)
 	// each height: there the vertical gradient belongs to the hemisphere and has to go,
 	// here it is part of what a mirror sees and has to stay.
 	float3 mean = vWse2SkyCube[0].xyz + vWse2SkyCube[2].xyz * (1.0f / 3.0f);
+	float3 smooth = (base + extra) / max(mean, 0.0001f);
+	// And past the lobe, towards everything in front of the surface at once. A material
+	// rougher than the bottom level stands for walks from that level towards the fit instead
+	// of from a point towards it, which is the whole difference. Uniform, like the level
+	// above it, so the shader pays for neither.
+	float toSmooth = saturate((roughness - SKY_CUBE_LOBE_ROUGHNESS) / (1.0f - SKY_CUBE_LOBE_ROUGHNESS));
 
-	return lerp(sharp, (base + extra) / max(mean, 0.0001f), roughness);
+	return lerp(sharp, smooth, toSmooth);
 }
 
 // The fog in the scale THIS cube is read in. The cube arrives divided by its own average so
