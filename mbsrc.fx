@@ -535,6 +535,11 @@
 	// How much of a surface's own roughness is believed when it reflects the sky. Zero
 	// reflects sharply whatever the material says, which is what this did before.
 	float fSkyReflectionBlur = 0.0f;
+	// How much the weapon's environment term stands on its own as a reflection instead of
+	// being a picture lit by whatever light falls on the blade. Zero is retail behaviour to
+	// the bit. See the comment where it is used - the attenuation it undoes was protection
+	// against a photograph of a sunny day, and the baked cube does not need protecting.
+	float fSkyReflectionMirror = 0.0f;
 	// How far through a change of probe the engine is, counted backwards: one at the moment
 	// the cube is exchanged and nothing once the crossing is done.
 	//
@@ -3585,7 +3590,10 @@ struct VS_OUTPUT_ENVMAP_SPECULAR
 	// is built in view space, which is why the stock reflection never moves when a blade
 	// is turned: it does not know where anything is. This does, and it is worked out in
 	// the vertex shader because the direction varies smoothly and the camera is a uniform.
-	float3 WorldReflect         : TEXCOORD5;
+	//
+	// And the cosine between the normal and the view in w, for the Fresnel of the mirror
+	// path. It costs nothing: the register was a float3 with its fourth component idle.
+	float4 WorldReflect         : TEXCOORD5;
 #endif
 };
 VS_OUTPUT_ENVMAP_SPECULAR vs_envmap_specular(uniform const int PcfMode, float4 vPosition : POSITION, float3 vNormal : NORMAL, float2 tc : TEXCOORD0, float4 vColor : COLOR0)
@@ -3646,7 +3654,7 @@ VS_OUTPUT_ENVMAP_SPECULAR vs_envmap_specular(uniform const int PcfMode, float4 v
 	Out.Tex0.zw = envpos;
 
 #if defined (SHADER_MODEL_3)
-	Out.WorldReflect = reflect(-relative_cam_pos, vWorldN);
+	Out.WorldReflect = float4(reflect(-relative_cam_pos, vWorldN), saturate(dot(vWorldN, relative_cam_pos)));
 #endif
 
 	float4 diffuse_light = vAmbientColor;
@@ -3773,7 +3781,7 @@ VS_OUTPUT_ENVMAP_SPECULAR vs_envmap_specular_Instanced(uniform const int PcfMode
 	Out.Tex0.zw = envpos;
 
 #if defined (SHADER_MODEL_3)
-	Out.WorldReflect = reflect(-relative_cam_pos, vWorldN);
+	Out.WorldReflect = float4(reflect(-relative_cam_pos, vWorldN), saturate(dot(vWorldN, relative_cam_pos)));
 #endif
 
 	float4 diffuse_light = vAmbientColor;
@@ -3833,6 +3841,30 @@ VS_OUTPUT_ENVMAP_SPECULAR vs_envmap_specular_Instanced(uniform const int PcfMode
 	return Out;
 }
 
+// The environment term, with the light that reaches the blade on one side and the mirror on
+// the other. Written as a macro because the two shaders that need it compute specTexture
+// differently - one a colour, one a scalar - and because the shader model 2 build has to come
+// out of the compiler byte for byte as it did before.
+// And the other half of the same statement: the diffuse term gives up exactly the share the
+// mirror takes. Without this the blade carried its whole scattered colour AND a reflection on
+// top of it, which in daylight is 0.6 plus 0.4 times a sky of nearly one - white, flat, and
+// with the structure that was the entire point buried under the clipping. Metals scatter
+// little and reflect much; retail hid the contradiction by attenuating the reflection into
+// nothing, and the honest form is to let it take its share rather than to add it.
+#if defined (SHADER_MODEL_3)
+	#define ENVMAP_TAKE_THE_REFLECTED_SHARE(colour) colour *= 1.0f - mirrorFresnel * mirrorAmount
+#else
+	#define ENVMAP_TAKE_THE_REFLECTED_SHARE(colour)
+#endif
+
+#if defined (SHADER_MODEL_3)
+	#define ENVMAP_REFLECTION(litByTheBlade) \
+		(lerp((litByTheBlade).rgb * In.Color.rgb * specTexture, mirrorTerm, mirrorAmount) * envColor.rgb)
+#else
+	#define ENVMAP_REFLECTION(litByTheBlade) \
+		((litByTheBlade) * (In.Color.rgb * envColor.rgb * specTexture))
+#endif
+
 PS_OUTPUT ps_envmap_specular(VS_OUTPUT_ENVMAP_SPECULAR In, uniform const int PcfMode)
 {
 	PS_OUTPUT Output;
@@ -3859,6 +3891,14 @@ PS_OUTPUT ps_envmap_specular(VS_OUTPUT_ENVMAP_SPECULAR In, uniform const int Pcf
 	float3 envColor = tex2D(EnvTextureSampler, In.Tex0.zw).rgb;
 
 #if defined (SHADER_MODEL_3)
+	// What the environment term is worth as a reflection rather than as a picture lit by the
+	// blade, and how much of that the key asks for. Both nothing without a cube.
+	float3 mirrorTerm = 0.0f;
+	// The same Fresnel kept on its own, because it is a SHARE: what a surface reflects it
+	// does not also scatter, and the diffuse half has to give exactly that much up.
+	float3 mirrorFresnel = 0.0f;
+	float mirrorAmount = 0.0f;
+
 	// The place this blade is actually in, instead of the village painted on the sphere map.
 	// Began as a multiplier on that picture, which was the right bargain while there was one
 	// probe in the middle of the scene - the picture was a place, ours was an average of the
@@ -3874,7 +3914,41 @@ PS_OUTPUT ps_envmap_specular(VS_OUTPUT_ENVMAP_SPECULAR In, uniform const int Pcf
 		// itself, which is the modulation this replaced rather than anything broken.
 		float3 pictureLevel = tex2Dlod(EnvTextureSampler, float4(In.Tex0.zw, 0.0f, 15.0f)).rgb;
 
-		envColor = mirror_the_place(envColor, pictureLevel, In.WorldReflect);
+		envColor = mirror_the_place(envColor, pictureLevel, In.WorldReflect.xyz);
+
+		// And then what it is worth. Retail multiplies this term by In.Color - the diffuse
+		// light on the blade - and by the sun that reaches it, which attenuates a reflection
+		// about twentyfold. That was protection and not physics: earthenvmap is a photograph
+		// of a sunny day, and without the attenuation a blade would have blazed at midnight
+		// and in a cellar. The cube is baked from THIS scene: it is dark at night by itself,
+		// it holds the room indoors and the murk under water. So the protection became a
+		// second subtraction of the same thing, and this key undoes it.
+		//
+		// In its place, Schlick with the specular map as F0 - which is what a metal's
+		// reflectance is - rising to one at grazing angles as every surface does. The cosine
+		// arrives in the w of the reflection vector, free.
+		mirrorFresnel = specTexture + (1.0f - specTexture) * pow(1.0f - saturate(In.WorldReflect.w), 5.0f);
+		// And in absolute radiance rather than in the picture's level. The level match above
+		// exists so that a module's weapons carry exactly as much light as before; here the
+		// whole point is that a mirror is as bright as what it mirrors, so the match is
+		// divided back out. The cube's own mean is uniform, so only the divide by the
+		// picture's level is left per pixel.
+		float3 cubeMean = 1.0f / vWse2SkyCube[9].xyz;
+
+		mirrorTerm = mirrorFresnel * (dot(cubeMean, 1.0f / 3.0f) / max(dot(pictureLevel, 1.0f / 3.0f), 0.0001f));
+		mirrorAmount = saturate(fSkyReflectionMirror);
+		// And in the blade's own colour, which is what makes it steel rather than glass. A
+		// metal has no diffuse term at all: what it shows IS its reflection, tinted by its
+		// own reflectance, and the painted texture on a weapon is the artist's drawing of
+		// exactly that. Laying a neutral sky over it instead takes the share out of the
+		// drawing and hands back a milky surface with no steel left in it - which is what
+		// the first version did and what it was reported as.
+		//
+		// With this the texture survives at full strength on both sides of the exchange -
+		// texColor * (vcol * (1 - F) + cube * F) - and the reflection changes only how
+		// bright the blade is and what colour: sky blue turned one way, earth turned the
+		// other.
+		mirrorTerm *= texColor.rgb;
 	}
 
 	// And then the air, at its own strength, because what is in envColor is the reflection
@@ -3919,14 +3993,16 @@ PS_OUTPUT ps_envmap_specular(VS_OUTPUT_ENVMAP_SPECULAR In, uniform const int Pcf
 		float4 vcol = In.Color;
 		vcol.rgb += (In.SunLight.rgb + fSpecular) * sun_amount;
 		Output.RGBColor = (texColor * vcol);
-		Output.RGBColor.rgb += (In.SunLight * sun_amount + 0.3f) * (In.Color.rgb * envColor.rgb * specTexture);
+		ENVMAP_TAKE_THE_REFLECTED_SHARE(Output.RGBColor.rgb);
+		Output.RGBColor.rgb += ENVMAP_REFLECTION(In.SunLight * sun_amount + 0.3f);
 	}
 	else
 	{
 		float4 vcol = In.Color;
 		vcol.rgb += (In.SunLight.rgb + fSpecular);
 		Output.RGBColor = (texColor * vcol);
-		Output.RGBColor.rgb += (In.SunLight + 0.3f) * (In.Color.rgb * envColor.rgb * specTexture);
+		ENVMAP_TAKE_THE_REFLECTED_SHARE(Output.RGBColor.rgb);
+		Output.RGBColor.rgb += ENVMAP_REFLECTION(In.SunLight + 0.3f);
 	}
 
 	OUTPUT_GAMMA(Output.RGBColor.rgb);
@@ -3968,6 +4044,14 @@ PS_OUTPUT ps_envmap_specular_singlespec(VS_OUTPUT_ENVMAP_SPECULAR In, uniform co
 	float3 envColor = tex2D(EnvTextureSampler, In.Tex0.zw).rgb;
 
 #if defined (SHADER_MODEL_3)
+	// What the environment term is worth as a reflection rather than as a picture lit by the
+	// blade, and how much of that the key asks for. Both nothing without a cube.
+	float3 mirrorTerm = 0.0f;
+	// The same Fresnel kept on its own, because it is a SHARE: what a surface reflects it
+	// does not also scatter, and the diffuse half has to give exactly that much up.
+	float3 mirrorFresnel = 0.0f;
+	float mirrorAmount = 0.0f;
+
 	// The place this blade is actually in, instead of the village painted on the sphere map.
 	// Began as a multiplier on that picture, which was the right bargain while there was one
 	// probe in the middle of the scene - the picture was a place, ours was an average of the
@@ -3983,7 +4067,29 @@ PS_OUTPUT ps_envmap_specular_singlespec(VS_OUTPUT_ENVMAP_SPECULAR In, uniform co
 		// itself, which is the modulation this replaced rather than anything broken.
 		float3 pictureLevel = tex2Dlod(EnvTextureSampler, float4(In.Tex0.zw, 0.0f, 15.0f)).rgb;
 
-		envColor = mirror_the_place(envColor, pictureLevel, In.WorldReflect);
+		envColor = mirror_the_place(envColor, pictureLevel, In.WorldReflect.xyz);
+
+		// And then what it is worth. Retail multiplies this term by In.Color - the diffuse
+		// light on the blade - and by the sun that reaches it, which attenuates a reflection
+		// about twentyfold. That was protection and not physics: earthenvmap is a photograph
+		// of a sunny day, and without the attenuation a blade would have blazed at midnight
+		// and in a cellar. The cube is baked from THIS scene: it is dark at night by itself,
+		// it holds the room indoors and the murk under water. So the protection became a
+		// second subtraction of the same thing, and this key undoes it.
+		//
+		// In its place, Schlick with the specular map as F0 - which is what a metal's
+		// reflectance is - rising to one at grazing angles as every surface does. The cosine
+		// arrives in the w of the reflection vector, free.
+		mirrorFresnel = specTexture + (1.0f - specTexture) * pow(1.0f - saturate(In.WorldReflect.w), 5.0f);
+		// And in absolute radiance rather than in the picture's level. The level match above
+		// exists so that a module's weapons carry exactly as much light as before; here the
+		// whole point is that a mirror is as bright as what it mirrors, so the match is
+		// divided back out. The cube's own mean is uniform, so only the divide by the
+		// picture's level is left per pixel.
+		float3 cubeMean = 1.0f / vWse2SkyCube[9].xyz;
+
+		mirrorTerm = mirrorFresnel * (dot(cubeMean, 1.0f / 3.0f) / max(dot(pictureLevel, 1.0f / 3.0f), 0.0001f));
+		mirrorAmount = saturate(fSkyReflectionMirror);
 	}
 
 	// And then the air, at its own strength, because what is in envColor is the reflection
@@ -4027,14 +4133,16 @@ PS_OUTPUT ps_envmap_specular_singlespec(VS_OUTPUT_ENVMAP_SPECULAR In, uniform co
 		float4 vcol = In.Color;
 		vcol.rgb += (In.SunLight.rgb + fSpecular) * sun_amount;
 		Output.RGBColor = (texColor * vcol);
-		Output.RGBColor.rgb += (In.SunLight * sun_amount + 0.3f) * (In.Color.rgb * envColor.rgb * specTexture);
+		ENVMAP_TAKE_THE_REFLECTED_SHARE(Output.RGBColor.rgb);
+		Output.RGBColor.rgb += ENVMAP_REFLECTION(In.SunLight * sun_amount + 0.3f);
 	}
 	else
 	{
 		float4 vcol = In.Color;
 		vcol.rgb += (In.SunLight.rgb + fSpecular);
 		Output.RGBColor = (texColor * vcol);
-		Output.RGBColor.rgb += (In.SunLight + 0.3f) * (In.Color.rgb * envColor.rgb * specTexture);
+		ENVMAP_TAKE_THE_REFLECTED_SHARE(Output.RGBColor.rgb);
+		Output.RGBColor.rgb += ENVMAP_REFLECTION(In.SunLight + 0.3f);
 	}
 
 	OUTPUT_GAMMA(Output.RGBColor.rgb);
