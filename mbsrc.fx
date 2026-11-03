@@ -535,6 +535,17 @@
 	// How much of a surface's own roughness is believed when it reflects the sky. Zero
 	// reflects sharply whatever the material says, which is what this did before.
 	float fSkyReflectionBlur = 0.0f;
+	// How far through a change of probe the engine is, counted backwards: one at the moment
+	// the cube is exchanged and nothing once the crossing is done.
+	//
+	// There is one cube sampler, so the texture cannot be cross faded and has to snap, and
+	// on a polished surface that step is visible. This hides it without a second sampler:
+	// it drives the roughness to one for the length of the crossing, which sends the
+	// reflection to the smooth end of its range - and the smooth end is the nine ambient
+	// terms, which the engine IS interpolating. So the sharp sample dissolves exactly where
+	// it would have jumped and comes back as the terms arrive. The whole roughness
+	// expression is uniform, so this costs nothing per pixel.
+	float fSkyCubeTransition = 0.0f;
 	// The air between a surface and whatever it reflects: rgb is the fog's own colour and
 	// w how far towards it the reflection has gone. Zero in w is
 	// clear air, and that is what an engine which never heard of this sends.
@@ -1331,7 +1342,9 @@ float3 fog_the_mirror(float3 mirrored)
 // the root and the divide are done once per material on the processor rather than per pixel.
 float get_sky_cube_roughness()
 {
-	return saturate(sqrt(2.0f / (fMaterialPower + 2.0f)) * fSkyReflectionBlur);
+	// The material's own roughness, except while a probe is changing hands - see
+	// fSkyCubeTransition. Uniform throughout, so D3DX works it out once on the processor.
+	return saturate(max(sqrt(2.0f / (fMaterialPower + 2.0f)) * fSkyReflectionBlur, fSkyCubeTransition));
 }
 #endif
 
