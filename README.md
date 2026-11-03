@@ -101,6 +101,27 @@ In `rgl_log.txt`:
 
 Only with `bDepthEffects` on; without it no depth pass is built and no effect is loaded.
 
+## The post processing, `postFX_WSE2.fx`
+
+A third piece, and the one that is not compiled here at all. Warband's post processing is
+HLSL that the engine compiles at startup from a file beside the executable, so it ships as
+source: `postFX.fx` is the chain the game draws, and `postFX_WSE2.fx` holds what WSE2 adds
+to it - the ambient occlusion passes, the sun shafts and the FXAA, which `postFX.fx`
+reaches by including it.
+
+A module may ship a `PostFx.fx` of its own, and then the engine takes that one and nothing
+here is involved: the occlusion and the shafts are simply absent, which the log says and
+which is not an error. A module author who wants them adds the include; nothing else about
+their own chain has to change.
+
+`Fxaa3_11.h` is NVIDIA's, included under `#if FXAA`, and nothing else supplies it. It
+ships beside the two.
+
+These files used to live in the WSE2 SDK, which put the sources we write in one repository
+and the sources we write in another, and duly produced two copies of `wse2_shaders.ini`
+that had drifted apart. Everything written in HLSL is here now; the SDK keeps what a
+modder merges into a module system.
+
 ## Requirements
 
 A WSE2 build that searches for `mb_wse2_*` and carries `wse2_shaders.ini` and
@@ -111,11 +132,12 @@ Nothing here is built under the names the game or a module uses, so a build that
 that search cannot load these effects at all - there is no longer any route that works by
 overwriting a retail or module file.
 
-Copies of both are in this repository, at the root. They are the same files WSE2 ships,
-kept here so the table the effects were built against can be read alongside them, and so
-a build that predates them can be brought up to date: put `wse2_shaders.ini` next to the
-executable and `wse2_shaders.brf` in `CommonRes`. On a current build there is no need to
-touch either - whatever the WSE2 install already has is what gets used.
+Both live in this repository, at the root, and a WSE2 release is laid out from here -
+so the table the effects were built against is read alongside them rather than kept
+somewhere else and allowed to drift. A build that predates them can be brought up to date
+by hand: put `wse2_shaders.ini` next to the executable and `wse2_shaders.brf` in
+`CommonRes`. On a current build there is no need to touch either - whatever the WSE2
+install already has is what gets used.
 
 Without any of these effects WSE2 works normally - those five pairs are reported as
 unavailable in the log and the rest of the table does its job.
@@ -204,10 +226,15 @@ builds can be reproduced and audited; apart from the added techniques they are u
     fx_configuration.h           needed to compile, unchanged from the game
     fxc.exe, D3Dcompiler_47.dll  the shader compiler
 
-    wse2_shaders.ini             copies of what WSE2 ships, for reference
-    wse2_shaders.brf
+    postFX.fx                    the post processing chain, compiled by the engine
+    postFX_WSE2.fx               what WSE2 adds to it: occlusion, sun shafts, FXAA
+    Fxaa3_11.h                   NVIDIA's, included by the above
 
-    Napoleonic Wars/             the module's source, its build script and pairing table
-    Viking Conquest/             the module's source, its build script and notes
+    wse2_shaders.ini             the pairing table a WSE2 release ships
+    wse2_shaders.brf             the shader records that go with it
+    wse2_shaders.py              builds that .brf from the record layout
+
+    Napoleonic Wars/             the module's source, build script, pairing table, postFX
+    Viking Conquest/             the module's source, build script, notes, postFX
 
 The compiled effects are not in the repository; they are published as release assets.

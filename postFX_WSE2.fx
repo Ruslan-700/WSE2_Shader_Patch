@@ -1,0 +1,556 @@
+
+#if defined PS_3
+#if FXAA
+#define FXAA_PC 1
+#define FXAA_HLSL_3 1
+#if FXAA == 1
+#define FXAA_QUALITY__PRESET 12
+#elif FXAA == 2
+#define FXAA_QUALITY__PRESET 22
+#elif FXAA == 3
+#define FXAA_QUALITY__PRESET 26
+#endif
+#define FXAA_GREEN_AS_LUMA 1
+#include "Fxaa3_11.h"
+#endif
+
+#define PreSharpenHighQuality true
+#define PreSharpenBlurFactor 2.0
+#define PreSharpenAverageFactor 0.6
+#define PreSharpenOriginalFactor (1 + PreSharpenBlurFactor)
+#define PreSharpenEdgeFactor 0.2
+#define PreSharpenVal0 1.0
+#define PreSharpenVal1 ((PreSharpenVal0 - 1) / 8.0)
+
+#define px g_HalfPixel_ViewportSizeInv.z
+#define py g_HalfPixel_ViewportSizeInv.w
+#define dx (PreSharpenAverageFactor * px)
+#define dy (PreSharpenAverageFactor * py)
+
+float4 PreSharpenPass(float4 ori, float2 tex)
+{
+	float4 c1 = tex2D(postFX_sampler0, tex + float2(-dx, -dy));
+	float4 c2 = tex2D(postFX_sampler0, tex + float2(0, -dy));
+	float4 c3 = tex2D(postFX_sampler0, tex + float2(dx, -dy));
+	float4 c4 = tex2D(postFX_sampler0, tex + float2(-dx, 0));
+	float4 c5 = tex2D(postFX_sampler0, tex + float2(dx, 0));
+	float4 c6 = tex2D(postFX_sampler0, tex + float2(-dx, dy));
+	float4 c7 = tex2D(postFX_sampler0, tex + float2(0, dy));
+	float4 c8 = tex2D(postFX_sampler0, tex + float2(dx, dy));
+	float4 blur = (c1 + c3 + c6 + c8 + 2 * (c2 + c4 + c5 + c7) + 4 * ori) * 0.0625;
+	float4 cori = PreSharpenOriginalFactor * ori - PreSharpenBlurFactor * blur;
+	
+	if (PreSharpenHighQuality)
+	{
+		c1 = tex2D(postFX_sampler0, tex + float2(-px, -py));
+		c2 = tex2D(postFX_sampler0, tex + float2(0, -py));
+		c3 = tex2D(postFX_sampler0, tex + float2(px, -py));
+		c4 = tex2D(postFX_sampler0, tex + float2(-px, 0));
+		c5 = tex2D(postFX_sampler0, tex + float2(px, 0));
+		c6 = tex2D(postFX_sampler0, tex + float2(-px, py));
+		c7 = tex2D(postFX_sampler0, tex + float2(0, py));
+		c8 = tex2D(postFX_sampler0, tex + float2(px, py));
+	}
+	
+	float delta1 = (c3 + 2 * c5 + c8) - (c1 + 2 * c4 + c6);
+	float delta2 = (c6 + 2 * c7 + c8) - (c1 + 2 * c2 + c3);
+	
+	if (sqrt(mul(delta1, delta1) + mul(delta2, delta2)) > PreSharpenEdgeFactor)
+		return ori * PreSharpenVal0 - (c1 + c2 + c3 + c4 + c5 + c6 + c7 + c8) * PreSharpenVal1;
+	else
+		return cori;
+}
+
+float4 PostSharpenPass(float4 orig, float2 tex, float factor)
+{
+	float4 color;
+	
+	color = 9.0 * orig;
+	color -= tex2D(postFX_sampler0, tex.xy + float2(px, py));
+	color -= tex2D(postFX_sampler0, tex.xy + float2(0, py));
+	color -= tex2D(postFX_sampler0, tex.xy + float2(-px, py));
+	color -= tex2D(postFX_sampler0, tex.xy + float2(-px, 0));
+	color -= tex2D(postFX_sampler0, tex.xy + float2(-px, -py));
+	color -= tex2D(postFX_sampler0, tex.xy + float2(0, -py));
+	color -= tex2D(postFX_sampler0, tex.xy + float2(px, -py));
+	color -= tex2D(postFX_sampler0, tex.xy + float2(px, 0));
+	color = color * factor + (1.0 - factor) * orig;
+	color.a = orig.a;
+	return color;
+}
+
+#define TechniAmount 0.30
+#define TechniPower 4.5
+
+#define redfilter float4(0.8, 1.0, 0.8, 1.00)
+#define greenfilter float4(0.30, 1.0, 0.0, 1.0)
+#define bluefilter float4(0.25, 1.0, 1.0, 1.0)
+#define redorangefilter float4(1.05, 0.620, 0.0, 1.0)
+#define cyanfilter float4(0.0, 1.30, 1.0, 1.0)
+#define magentafilter float4(1.0, 0.0, 1.05, 1.05)
+#define yellowfilter float4(1.6, 1.6, 0.05, 1.0)
+
+float4 TechnicolorPass(float4 colorInput, float2 tex)
+{
+	float4 tcol = colorInput;
+	float4 filtgreen = tcol * greenfilter;
+	float4 filtblue = tcol * magentafilter;
+	float4 filtred = tcol * redorangefilter;
+	float4 rednegative = float((filtred.r + filtred.g + filtred.b) / TechniPower);
+	float4 greennegative = float((filtgreen.r + filtgreen.g + filtgreen.b) / TechniPower);
+	float4 bluenegative = float((filtblue.r + filtblue.g + filtblue.b) / TechniPower);
+	float4 redoutput = rednegative + cyanfilter;
+	float4 greenoutput = greennegative + magentafilter;
+	float4 blueoutput = bluenegative + yellowfilter;
+	float4 result = redoutput * greenoutput * blueoutput;
+	
+	return lerp(tcol, result, TechniAmount);
+}
+
+#define Gamma 1.02
+#define Exposure -0.05
+#define Saturation 0.35
+
+float4 TonemapPass(float4 colorInput, float2 tex)
+{
+	float4 color = colorInput;
+	
+	color *= pow(2.0f, Exposure);
+	color = pow(color, Gamma);
+	float3 lumCoeff = float3(0.299, 0.587, 0.114);
+	float lum = dot (lumCoeff, color.rgb);
+	float3 blend = lum.rrr;
+	float L = min(1, max (0, 10 * (lum - 0.45)));
+	float3 result1 = 2.0f * color.rgb * blend;
+	float3 result2 = 1.0f - 2.0f * (1.0f - blend) * (1.0f - color.rgb);
+	float3 newColor = lerp(result1, result2, L);
+	float4 middlegray = float(color.r + color.g + color.b) / 3;
+	float4 diffcolor = color - middlegray;
+	color = (color + diffcolor * Saturation) / (1 + (diffcolor * Saturation));
+	return color;
+}
+
+VS_OUT_POSTFX vs_main_postFX_postprocess(float4 pos: POSITION)
+{
+	VS_OUT_POSTFX Out;
+	
+	Out.Pos = pos;
+	Out.Tex = (float2(pos.x, -pos.y) * 0.5f + 0.5f) + g_HalfPixel_ViewportSizeInv.xy;
+	
+	return Out;
+}
+
+VertexShader postprocess_vertex_shader = compile vs_3_0 vs_main_postFX_postprocess();
+
+float4 ps_main_postFX_postprocess(float2 texCoord: TEXCOORD0) : COLOR
+{
+	float4 tex;
+	
+#if FXAA
+	float qualityEdgeThreshold;
+#if FXAA == 1
+	qualityEdgeThreshold = 0.250f;
+#elif FXAA == 2
+	qualityEdgeThreshold = 0.166f;
+#elif FXAA == 3
+	qualityEdgeThreshold = 0.125f;
+#endif
+	tex = FxaaPixelShader(texCoord, 0, postFX_sampler0, postFX_sampler0, postFX_sampler0, g_HalfPixel_ViewportSizeInv.zw, 0, 0, 0, 0.75f, qualityEdgeThreshold, 0.0f, 0, 0, 0, 0);
+#else
+	tex = tex2D(postFX_sampler0, texCoord);
+#endif
+	
+#if POSTPROCESS > 1
+	tex = PreSharpenPass(tex, texCoord);
+#endif
+	
+#if POSTPROCESS > 2
+	tex = TechnicolorPass(tex, texCoord);
+	tex = TonemapPass(tex, texCoord);
+#endif
+	
+#if POSTPROCESS > 1
+	tex = PostSharpenPass(tex, texCoord, 0.03f);
+#elif POSTPROCESS == 1
+	tex = PostSharpenPass(tex, texCoord, 0.04f);
+#endif
+	
+	tex.w = 1;
+	return saturate(tex);
+}
+
+technique postFX_postprocess { pass P0 { VertexShader = postprocess_vertex_shader; PixelShader = compile ps_3_0 ps_main_postFX_postprocess(); } }
+
+////////////////////////////////////////////////////////////////////////////////////
+// Screen space ambient occlusion.
+//
+// Self contained on purpose. These are the engine's own passes, named and looked up by it,
+// so a module's postFX.fx gets occlusion from the include alone and none of the techniques
+// it wrote itself have to change. The engine resolves the names once and leaves the whole
+// chain out when they are missing, so an older postFX simply draws without occlusion.
+//
+// Depth here is linear - the scene writes Out.Pos.z * far_clip_Inv - so a view space
+// position is one multiply, with no projection matrix to invert. Normals are not available
+// at all and come from the derivatives of that position: that is what makes this depth
+// only, and it is why the result is faceted on curved surfaces and haloes across
+// silhouettes. The blur below is what makes that bearable.
+#if PS_3
+
+float4 g_SSAO_Projection;	// xy: tan(fov/2) per axis, zw: far - near, and near
+float4 g_SSAO_Settings;		// x: radius in metres, y: strength, z: fog density, w: unused
+
+// How far the sampling disc may reach in texture coordinates, whatever the radius in metres
+// works out to. It grows as one over the distance, so close to a wall a half metre is
+// already a sixth of the screen, and eight samples spread over that are a hundred pixels
+// apart - blotches, not occlusion, and too coarse for the blur to rescue. Past this the
+// occlusion simply stops growing, which is what every implementation does.
+static const float SSAO_MAX_SCREEN_RADIUS = 0.035f;
+
+// And how small it is allowed to get at the other end. Past the far threshold the disc
+// is wide enough for its samples to land on different texels and mean something; below
+// the near one they all land on the same few, and what comes back is the quantisation of
+// the depth target read as shading. In texels of this pass, which is half the width of
+// the screen. At a half metre radius and a sixty degree field that is roughly seventy
+// metres to two hundred - and past two hundred the samples are not taken at all.
+static const float SSAO_FULL_TEXELS = 6.0f;
+static const float SSAO_MIN_TEXELS = 2.0f;
+
+// A golden angle spiral: any prefix of it is still spread evenly, so the eight sample
+// technique can use the first half of the same table without clumping.
+static const float2 SSAO_KERNEL[16] =
+{
+	float2( 0.17678f,  0.00000f), float2(-0.22577f,  0.20683f),
+	float2( 0.03456f, -0.39377f), float2( 0.28457f,  0.37117f),
+	float2(-0.52222f, -0.09237f), float2( 0.49470f, -0.31468f),
+	float2(-0.16547f,  0.61553f), float2(-0.31556f, -0.60759f),
+	float2( 0.68464f,  0.25003f), float2(-0.71226f,  0.29401f),
+	float2( 0.34335f, -0.73373f), float2( 0.25373f,  0.80893f),
+	float2(-0.76475f, -0.44319f), float2( 0.89713f, -0.19723f),
+	float2(-0.54751f,  0.77877f), float2(-0.12649f, -0.97609f),
+};
+
+// The scene writes Out.Pos.z * far_clip_Inv through a right handed projection, which works
+// out as (distance - near) / (far - near). That is affine in the view position, so the
+// interpolator reproduces it exactly and it is linear in distance along the view axis.
+// Undoing it is one mad, and what comes out is a position in metres in a space whose z
+// points forward - self consistent, which is all the occlusion test asks for.
+//
+// tex2Dlod rather than tex2D: the depth target carries no mip levels, so the two fetch the
+// same texel, and the explicit level keeps the rotated kernel from asking for a gradient
+// that would mean nothing.
+// Returns the position in xyz and the depth it came from in w. The depth is wanted raw as
+// well, because zero there means nothing was ever drawn - the sky - and a position worked
+// out from it would sit at the near plane, right in front of the camera, which is the most
+// convincing occluder imaginable and entirely fictional.
+float4 ssao_view_sample(float2 tex)
+{
+	float depth = tex2Dlod(postFX_sampler0, float4(tex, 0.0f, 0.0f)).r;
+	float distance = depth * g_SSAO_Projection.z + g_SSAO_Projection.w;
+	float2 ndc = float2(tex.x * 2.0f - 1.0f, 1.0f - tex.y * 2.0f);
+
+	return float4(float3(ndc.x * g_SSAO_Projection.x, ndc.y * g_SSAO_Projection.y, 1.0f) * distance, depth);
+}
+
+// numSamples is uniform const so each technique compiles its own unrolled copy. A loop
+// counted by a constant register would be worse than slow: a pixel shader cannot address
+// the kernel table relatively, so it would not compile at all.
+float4 ps_main_postFX_ssao(uniform const int numSamples, float2 texCoord: TEXCOORD0) : COLOR
+{
+	float4 center = ssao_view_sample(texCoord);
+	float3 P = center.xyz;
+
+	// The sky never writes the depth target, so nothing here can be occluded.
+	if (center.w <= 0.0001f)
+		return 1.0f;
+
+	// The normal used to come from ddx/ddy of the position. At a silhouette those straddle
+	// the discontinuity and give a normal belonging to neither surface, which is what drew a
+	// dark fringe along a roof against the sky. Taking the four neighbours and keeping,
+	// per axis, whichever side is closer in depth picks the side that is the same surface -
+	// and a neighbour on the sky is far away in depth, so it loses by itself.
+	float2 texel = g_HalfPixel_ViewportSizeInv.zw;
+	float4 right = ssao_view_sample(texCoord + float2(texel.x, 0.0f));
+	float4 left  = ssao_view_sample(texCoord - float2(texel.x, 0.0f));
+	float4 down  = ssao_view_sample(texCoord + float2(0.0f, texel.y));
+	float4 up    = ssao_view_sample(texCoord - float2(0.0f, texel.y));
+
+	// Not dx and dy: this file already defines those as macros for the sharpen pass.
+	float3 deltaX = abs(right.w - center.w) < abs(center.w - left.w) ? right.xyz - P : P - left.xyz;
+	float3 deltaY = abs(down.w - center.w) < abs(center.w - up.w) ? down.xyz - P : P - up.xyz;
+
+	// deltaX runs right across the screen and deltaY runs down it, and down the screen is
+	// -y here, so this is the order that points the normal back at the camera.
+	float3 N = normalize(cross(deltaX, deltaY));
+
+	// The frustum is 2 * z * tan(fov/2) wide at this depth and that width is 1.0 in texture
+	// coordinates, so the radius in metres becomes a radius in texture coordinates by
+	// dividing by that. Close to the eye it has to be given up on: half a metre two metres
+	// away covers a sixth of the screen, and twelve samples spread over that are a hundred
+	// pixels apart, which is blotches rather than occlusion and far too coarse for the blur
+	// to rescue.
+	//
+	// Giving it up is done to the radius in METRES, once, and smoothly. Clamping the texture
+	// coordinate radius per axis instead - which is what stood here - fails twice over. The
+	// two axes reach the limit at different depths, because the aspect ratio sits in the
+	// tangents, so between those depths only x was clamped and the disc became an ellipse;
+	// and the clamp itself is a kink, at a fixed distance from the eye. Both read on open
+	// ground as a band of shading lying across the terrain at a set distance and sliding
+	// over it as the camera turns.
+	//
+	// r * z / (z + nearLimit) has no kink anywhere, keeps the disc a disc, tends to the
+	// configured radius with distance, and its texture coordinate radius is exactly
+	// SSAO_MAX_SCREEN_RADIUS at the eye and falls from there - so the sample spacing that
+	// the clamp existed to bound is still bounded.
+	float nearLimit = g_SSAO_Settings.x / (2.0f * SSAO_MAX_SCREEN_RADIUS * g_SSAO_Projection.x);
+	float worldRadius = g_SSAO_Settings.x * P.z / (P.z + nearLimit);
+	float2 radius = worldRadius / (2.0f * P.z * g_SSAO_Projection.xy);
+
+	// How far a sample may be before it counts as a different object rather than an
+	// occluder. It follows the radius actually sampled at this pixel, not the configured
+	// one: a fixed distance in metres against a radius that varies with depth is a second
+	// way for the occlusion to change character partway up the ground.
+	float reach = worldRadius * 3.0f;
+
+	// Faded rather than cut, and the early out sits exactly where the fade reaches zero,
+	// so the two agree and no line is drawn across the ground where one takes over from
+	// the other. Distance is screen coherent, so the branch is taken by whole regions of
+	// the frame at once, which is the case a pixel shader branch is actually good at.
+	float fade = saturate((radius.x / g_HalfPixel_ViewportSizeInv.z - SSAO_MIN_TEXELS)
+		/ (SSAO_FULL_TEXELS - SSAO_MIN_TEXELS));
+
+	// And faded again by how much of this surface the fog lets through, because the
+	// occlusion is multiplied into a colour that already has the fog in it. Without this
+	// a crease on a surface the fog has whited out is still drawn at full strength: sharp
+	// dark lines over geometry that is barely there. Under water it is unmissable - that
+	// density washes the frame out within metres - but it is the same mistake in a thick
+	// morning fog, only slower to notice.
+	//
+	// Exactly the fog's own curve, 1/exp2(d * density) against the ray distance, so the
+	// shading fades at the rate the surface itself does rather than at one picked to look
+	// right. length(P) rather than P.z for the same reason: the forward pass fogs by
+	// length of the view space position, and at the edge of a wide field those differ by
+	// enough to see. Density zero leaves the term at one, which is what an engine that
+	// does not send it gets.
+	fade *= exp2(-length(P) * g_SSAO_Settings.z);
+
+	// Both reasons to stop share the one early out, and the threshold is what the frame
+	// can show rather than zero: below a 255th of full strength the darkening does not
+	// exist in an eight bit channel. So there is still no line where it takes over, which
+	// is the property the distance fade was built around and must not lose.
+	if (fade <= 0.004f)
+		return 1.0f;
+
+	// Turning the kernel by a per pixel angle trades banding for noise, which the blur can
+	// then do something about. Banding it could not.
+	float angle = frac(sin(dot(texCoord, float2(12.9898f, 78.233f))) * 43758.5453f) * 6.2831853f;
+	float2 rot = float2(cos(angle), sin(angle));
+
+	float occlusion = 0.0f;
+
+	// Unrolled on purpose. Left as a loop, a pixel shader cannot address the kernel
+	// table relatively, so the compiler walks the whole table on every iteration instead.
+	[unroll] for (int i = 0; i < numSamples; ++i)
+	{
+		float2 k = SSAO_KERNEL[i];
+		float2 offset = float2(k.x * rot.x - k.y * rot.y, k.x * rot.y + k.y * rot.x) * radius;
+
+		float4 sample = ssao_view_sample(texCoord + offset);
+		float3 toSample = sample.xyz - P;
+		float distance = length(toSample);
+
+		// The cosine decides how much of the hemisphere the sample blocks; subtracting a
+		// little keeps a flat surface from occluding itself through depth precision. The
+		// second term drops samples too far away to be an occluder rather than a different
+		// object altogether, which is what otherwise draws a dark halo around everything.
+		// The third keeps the sky out of it: untouched depth is not a surface.
+		// dot(N, v / d) written as dot(N, v) / d: the same number for three fewer multiplies,
+		// which matters when it is paid for on every sample.
+		occlusion += saturate(dot(N, toSample) / max(distance, 0.0001f) - 0.02f)
+		           * saturate(1.0f - distance / reach)
+		           * step(0.0001f, sample.w);
+	}
+
+	return saturate(1.0f - occlusion * g_SSAO_Settings.y * fade / numSamples);
+}
+
+// Separable, and weighted by depth so the occlusion does not bleed across a silhouette.
+// The tolerance is relative because the depth is linear: a centimetre matters underfoot and
+// is nothing at the far plane.
+float4 ps_main_postFX_ssao_blur(uniform const float2 direction, float2 texCoord: TEXCOORD0) : COLOR
+{
+	float2 step = direction * g_HalfPixel_ViewportSizeInv.zw;
+	float centerDepth = tex2D(postFX_sampler1, texCoord).r;
+
+	float occlusion = 0.0f;
+	float weightSum = 0.0f;
+
+	[unroll] for (int i = -3; i <= 3; ++i)
+	{
+		float2 tex = texCoord + step * i;
+		float depth = tex2D(postFX_sampler1, tex).r;
+		float weight = saturate(1.0f - abs(depth - centerDepth) / (centerDepth * 0.05f + 0.0005f));
+
+		occlusion += tex2D(postFX_sampler0, tex).r * weight;
+		weightSum += weight;
+	}
+
+	return occlusion / max(weightSum, 0.0001f);
+}
+
+// The scene with occlusion folded in. The engine points its final pass at this instead of
+// at the scene, which is the whole reason a module's own techniques need no edit.
+float4 ps_main_postFX_ssao_apply(float2 texCoord: TEXCOORD0) : COLOR
+{
+	float4 color = tex2D(postFX_sampler0, texCoord);
+
+	color.rgb *= tex2D(postFX_sampler1, texCoord).r;
+
+	return color;
+}
+
+technique postFX_ssao		{ pass P0 { VertexShader = vs_main_postFX_compiled; PixelShader = compile ps_3_0 ps_main_postFX_ssao(8); } }
+technique postFX_ssao_high	{ pass P0 { VertexShader = vs_main_postFX_compiled; PixelShader = compile ps_3_0 ps_main_postFX_ssao(12); } }
+technique postFX_ssao_blurX	{ pass P0 { VertexShader = vs_main_postFX_compiled; PixelShader = compile ps_3_0 ps_main_postFX_ssao_blur(float2(1.0f, 0.0f)); } }
+technique postFX_ssao_blurY	{ pass P0 { VertexShader = vs_main_postFX_compiled; PixelShader = compile ps_3_0 ps_main_postFX_ssao_blur(float2(0.0f, 1.0f)); } }
+// The occlusion on its own, for setting the radius and the strength by eye. It still goes
+// through whatever the final pass does with a scene, so the grey is not literal, but where
+// it darkens is exactly where occlusion was found.
+float4 ps_main_postFX_ssao_show(float2 texCoord: TEXCOORD0) : COLOR
+{
+	return tex2D(postFX_sampler1, texCoord).r;
+}
+
+technique postFX_ssao_apply	{ pass P0 { VertexShader = vs_main_postFX_compiled; PixelShader = compile ps_3_0 ps_main_postFX_ssao_apply(); } }
+technique postFX_ssao_show	{ pass P0 { VertexShader = vs_main_postFX_compiled; PixelShader = compile ps_3_0 ps_main_postFX_ssao_show(); } }
+
+// ---------------------------------------------------------------------------------------
+// Crepuscular rays. Light does not actually scatter anywhere here: what is drawn is the sky
+// smeared outward from the sun along the direction it would have come from, so wherever
+// something stands between the camera and the sky near the sun, the smear stops and a shaft
+// appears beside it. Depth only, like the occlusion above - a pixel the scene drew blocks
+// the sky, and a pixel it did not is sky.
+//
+// Three nodes again: a mask at a quarter of the width, two radial blurs over it, and an
+// apply pass that writes a full size copy of the scene with the rays added, which the final
+// pass reads instead of the scene itself. A module needs no edit for the same reason.
+
+// xy: the sun in texture coordinates. z: how much of it counts - zero behind the camera,
+// at night, or indoors, which is how the whole thing switches off without a branch.
+// w: one over how far from the sun, across the screen, a shaft is still drawn.
+float4 g_GodRays_Sun;
+// x: how far along the line to the sun one blur reaches, as a fraction of it. y: the weight
+// left at the far end of that reach, so how fast a shaft fades out. z: how much is added.
+// w: how bright the sky has to be before it is a source at all.
+float4 g_GodRays_Settings;
+
+#define GODRAYS_SAMPLES 8
+
+// The most of the smear any surface may take, however far away it is. The air in front of
+// a hill a kilometre off really does carry a lot of light, but the distance fog is already
+// drawing that, and laying the sun smear over it a second time is what turned a midday
+// horizon into a blue wash. The sky itself is exempt - it IS the light.
+static const float GODRAYS_AIRLIGHT_MAX = 0.25f;
+
+// What the sun would light if nothing were in the way. Everything the scene drew is a zero
+// here, and that hole is what becomes the shadow of a shaft after the blur.
+float4 ps_main_postFX_godrays_mask(float2 texCoord: TEXCOORD0) : COLOR
+{
+	// The sky is whatever the depth pass left behind, and that pass clears its target to
+	// white before drawing anything into it (rglRenderer.cpp, D3DCLEAR_TARGET 0xFFFFFFFF).
+	// So the sky reads one here, not zero - the comment on the occlusion above says zero
+	// and is simply wrong, which costs it nothing because its test is dead either way.
+	//
+	// Testing against one also means that a sampler which is not bound at all reads black
+	// and the mask comes out empty, which is a visible nothing rather than a smear of the
+	// whole scene pretending to be shafts.
+	float sky = step(0.999f, tex2D(postFX_sampler1, texCoord).r);
+
+	// Only what is brighter than the threshold. Two reasons, and the second is the one that
+	// matters: it keeps the shafts to the part of the sky that could cast them rather than
+	// smearing the whole horizon, and it drops everything the depth pass never drew.
+	// That pass skips water, anything that does not write z, and the sun flare billboard
+	// (rglRenderer.cpp, renderMeshEarlyZ), so each of those is left reading as sky and would
+	// otherwise stand in the mask as a source of its own - a bright patch trailing a shaft
+	// toward the sun from wherever it happens to be.
+	float3 color = max(0.0f, tex2D(postFX_sampler0, texCoord).rgb - g_GodRays_Settings.w);
+
+	return float4(color * sky, 1.0f);
+}
+
+// A march toward the sun, run twice. The second pass strides by what the first one covered,
+// so eight taps each give the reach of sixty four - the trick is old and it is the only way
+// a shaft gets long enough without the cost going with it.
+//
+// stepScale is uniform const, so each technique compiles its own copy and the weights fold
+// into constants.
+float4 ps_main_postFX_godrays_blur(uniform const float stepScale, float2 texCoord: TEXCOORD0) : COLOR
+{
+	float2 delta = (g_GodRays_Sun.xy - texCoord) * (g_GodRays_Settings.x * stepScale / GODRAYS_SAMPLES);
+
+	// Between them the two passes tap a uniform grid of GODRAYS_SAMPLES squared points over
+	// the reach, so the factor per tap is the end to end one spread over that grid. The far
+	// pass strides GODRAYS_SAMPLES times as far and fades that much faster per tap, which is
+	// what makes the two describe one curve rather than two.
+	float decay = pow(g_GodRays_Settings.y, stepScale / GODRAYS_SAMPLES);
+
+	float3 sum = 0.0f;
+	float weight = 1.0f;
+	float weightSum = 0.0f;
+	float2 tex = texCoord;
+
+	[unroll] for (int i = 0; i < GODRAYS_SAMPLES; ++i)
+	{
+		sum += tex2D(postFX_sampler0, tex).rgb * weight;
+		weightSum += weight;
+		weight *= decay;
+		tex += delta;
+	}
+
+	// By the weights used, so the mask keeps its brightness and only its shape changes.
+	return float4(sum / weightSum, 1.0f);
+}
+
+// How much air stands between the camera and this pixel, which is how much of the smear it
+// is entitled to. The depth target is distance over the far clip, so it is already that
+// fraction; zero means nothing was drawn, which is the sky, and the sky has all of it.
+//
+// Without this the shafts are added to everything alike and the sun shines through a hill
+// as brightly as through the sky beside it.
+float godrays_airlight(float2 texCoord)
+{
+	// One is the sky, and the sky is all of it; anything else is a fraction of the way to
+	// the far clip and gets that fraction, up to the ceiling above.
+	float depth = tex2D(postFX_sampler2, texCoord).r;
+
+	return (depth >= 0.999f) ? 1.0f : min(depth, GODRAYS_AIRLIGHT_MAX);
+}
+
+// Added, not blended: this is light arriving on top of what is already there. It goes in
+// before the tonemap, so on a bright day the curve pulls the shafts back with everything
+// else instead of letting them clip.
+float4 ps_main_postFX_godrays_apply(float2 texCoord: TEXCOORD0) : COLOR
+{
+	float4 color = tex2D(postFX_sampler0, texCoord);
+
+	color.rgb += tex2D(postFX_sampler1, texCoord).rgb
+		* (g_GodRays_Settings.z * g_GodRays_Sun.z * godrays_airlight(texCoord));
+
+	return color;
+}
+
+// The rays on their own, for setting strength and reach by eye.
+float4 ps_main_postFX_godrays_show(float2 texCoord: TEXCOORD0) : COLOR
+{
+	return float4(tex2D(postFX_sampler1, texCoord).rgb
+		* (g_GodRays_Settings.z * g_GodRays_Sun.z * godrays_airlight(texCoord)), 1.0f);
+}
+
+technique postFX_godrays_mask	{ pass P0 { VertexShader = vs_main_postFX_compiled; PixelShader = compile ps_3_0 ps_main_postFX_godrays_mask(); } }
+technique postFX_godrays_blur1	{ pass P0 { VertexShader = vs_main_postFX_compiled; PixelShader = compile ps_3_0 ps_main_postFX_godrays_blur(1.0f / GODRAYS_SAMPLES); } }
+technique postFX_godrays_blur2	{ pass P0 { VertexShader = vs_main_postFX_compiled; PixelShader = compile ps_3_0 ps_main_postFX_godrays_blur(1.0f); } }
+technique postFX_godrays_apply	{ pass P0 { VertexShader = vs_main_postFX_compiled; PixelShader = compile ps_3_0 ps_main_postFX_godrays_apply(); } }
+technique postFX_godrays_show	{ pass P0 { VertexShader = vs_main_postFX_compiled; PixelShader = compile ps_3_0 ps_main_postFX_godrays_show(); } }
+
+
+#endif
+#endif
