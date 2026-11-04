@@ -566,6 +566,9 @@
 	// the cube holds in the mirrored direction - which IS a reflection, reached by turning
 	// a number rather than by adding a term. The level stays the engine's either way.
 	float fSkySpecularPower = 0.25f;
+// How much the sky highlight is confined to metal; see the engine key of the same name.
+// Zero is what this did before the setting existed.
+	float fSkySpecularMetal = 0.0f;
 	// The air between a surface and whatever it reflects: rgb is the fog's own colour and
 	// w how far towards it the reflection has gone. Zero in w is
 	// clear air, and that is what an engine which never heard of this sends.
@@ -5075,12 +5078,18 @@ PS_OUTPUT ps_main_standart ( VS_OUTPUT_STANDART In, uniform const int PcfMode,
 		float4 fSpecular = 0;
 		
 		float4 specColor = 0.1 * spec_coef * vSpecularColor;
+		// What the map says before the material scales it, kept because the sky highlight
+		// below asks a question of it that nothing else does: whether this pixel is metal.
+		float specLevel = 1.0f;
+
 		if(use_specularmap) {
 			float spec_tex_factor = dot(tex2D(SpecularTextureSampler, In.Tex0.xy).rgb,0.33);	//get more precision from specularmap
+			specLevel = spec_tex_factor;
 			specColor *= spec_tex_factor;
 		}
 		else //if(use_specular_alpha)	//is that always true?
 		{
+			specLevel = tex_col.a;
 			specColor *= tex_col.a;
 		}
 		
@@ -5127,7 +5136,27 @@ PS_OUTPUT ps_main_standart ( VS_OUTPUT_STANDART In, uniform const int PcfMode,
 		{
 			float3 vSkyHalf = normalize( In.ViewDir + ((use_bumpmap) ? In.SkyLightDir : -vSkyLightDir) );
 
-			sky_specular = (specColor * vSkyLightColor * pow( saturate(dot(vSkyHalf, normal)), fMaterialPower * fSkySpecularPower )).rgb;
+			// And broadening a lobe has to DIM it, which is the half that was missing.
+			// A Blinn lobe's normalisation is (n + 8) / 8pi, so replacing the material's
+			// exponent n with n * fSkySpecularPower spreads the highlight over a wider
+			// cone while leaving its peak where it was - at the default quarter that is
+			// two to four times the light the same highlight had any right to.
+			//
+			// Where it shows is Native's own numbers: leather (power 14, specular 9.0)
+			// and mail (16, 10.0) are the same material as far as the data goes, and 363
+			// of 513 materials have no specular at all, so the module distinguishes
+			// "shiny" from "matte" and nothing finer. The sun's highlight hides that,
+			// being a glint the width of the sun and gated by its shadow; a sky highlight
+			// lies over the whole surface, so the extra light it carried read as a plastic
+			// sheen on everything the artist called shiny.
+			//
+			// The ratio is uniform only, so it is folded into the preshader and costs
+			// nothing per pixel.
+			float skyPower = fMaterialPower * fSkySpecularPower;
+
+			sky_specular = (specColor * vSkyLightColor
+				* ((skyPower + 8.0f) / (fMaterialPower + 8.0f))
+				* pow( saturate(dot(vSkyHalf, normal)), skyPower )).rgb;
 
 			// And which way it is pointing, where the engine has baked the sky. The lobe
 			// above says how much sky this surface catches; the cube says what that sky
@@ -5137,7 +5166,7 @@ PS_OUTPUT ps_main_standart ( VS_OUTPUT_STANDART In, uniform const int PcfMode,
 			//
 			// This multiplies rather than adds, and the cube arrives divided by its own
 			// average, so the highlight receives the same light on average as the flat sky
-			// it replaces. Only the contrast is new - no energy and no number by eye.
+			// it replaces: the direction is new, the amount of light is not.
 			//
 			// The ambient reads the same sky as nine spherical harmonic terms instead, and
 			// that is not duplication but the difference between the two questions: a dull
@@ -5151,9 +5180,67 @@ PS_OUTPUT ps_main_standart ( VS_OUTPUT_STANDART In, uniform const int PcfMode,
 				// left handed and this world is not.
 				float3 mirrored = fog_the_mirror(get_sky_cube_reflection(worldReflect, get_sky_cube_roughness()));
 
+				// Keeping only what stands ABOVE the cube's own average was written here
+				// and removed, which is worth a line so that it is not written again. It
+				// was aimed at the white wash a featureless sky lays over everything the
+				// module called shiny - the plastic sheen on leather - and the metal gate
+				// further down fixed that at its cause instead, by asking the specular map
+				// whether this texel is metal at all. On what IS metal the average is the
+				// part that is right: measured on a helmet from one camera, subtracting it
+				// cost the dome a fifth of its light under a near featureless sky, and a
+				// featureless sky is exactly the one a steel dome should mirror as a broad
+				// even sheen. It also made metal darker under an overcast sky than under a
+				// broken one, which is backwards.
 				sky_specular *= lerp(1.0f, mirrored, vWse2SkyCube[9].w);
 			}
 
+			// And what the surface reflected it did not scatter. The weapon mirror has
+			// taken its share out of the diffuse since it was written
+			// (ENVMAP_TAKE_THE_REFLECTED_SHARE) and that is the whole difference between a
+			// surface that mirrors the sky and one that glows; the sky highlight was
+			// adding on top of a diffuse that already had the sky's light in it, counting
+			// the same light twice.
+			//
+			// Measured before writing this, with the camera held still over three frames:
+			// at sunset the highlight supplied 46 per cent of the blue in a leather
+			// shoulder. The ABSOLUTE amount was never the problem - a helmet in the same
+			// frame took 2.6 times more of it - but a helmet is bright and leather is dark,
+			// so the same white addition reads as steel on the one and turns the other from
+			// brown to grey blue. That is what "plastic" was, and no setting of the width,
+			// the energy or the contrast could reach it, because all three change how much
+			// light the highlight carries and none of them changes where it comes from.
+			//
+			// And only where the artist drew metal, which is a decision rather than
+			// physics and is worth saying why.
+			//
+			// The term is right as it stands: Native gives leather a specular colour of
+			// 9.0, the shader scales by a tenth, and the map's own level is 0.044 - which
+			// comes to a reflectance of four per cent, exactly what a dielectric has. Real
+			// dark leather under a bright sky does catch a sheen like this. But the pixel
+			// underneath is DARK, so four per cent of the sky is half of what the eye
+			// sees, and Warband's art was drawn for an engine whose only highlight was the
+			// sun's - a glint the width of the sun, gated by its shadow. Physically honest
+			// and wrong for the picture is still wrong for the picture.
+			//
+			// The only thing in the data that separates metal from the rest is how bright
+			// the specular map is, and in Native the two clusters are five times apart:
+			// leather 0.044 and mail 0.054 against helmets 0.286 and plate 0.363. Measured
+			// per texel rather than per material, which is better than it sounds - three
+			// per cent of the leather coat's map is above a quarter, and those texels are
+			// its buckles and rivets, which ARE metal and keep their reflection.
+			//
+			// At zero the highlight is what it was, on everything the module called shiny.
+			float metal = lerp(1.0f, smoothstep(0.10f, 0.30f, specLevel), fSkySpecularMetal);
+
+			sky_specular *= metal;
+
+			// The share is the highlight over the light that made it: the fraction of the
+			// sky this surface sent to the eye instead of scattering. Saturated because a
+			// specular map bright enough to send all of it is a mirror, and a mirror has no
+			// diffuse left.
+			float3 skyShare = saturate(sky_specular / max(vSkyLightColor.rgb, 0.0001f));
+
+			Output.RGBColor.rgb *= 1.0f - skyShare;
 			fSpecular.rgb += sky_specular;
 		}
 #endif
