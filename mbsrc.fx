@@ -605,6 +605,12 @@
 	// format: DXT1 puts black under the transparency by definition, DXT5 keeps its alpha
 	// apart from a colour nobody zeroes. The engine answers it; zero is the safe default.
 	float fUnpremultiply = 0.0f;
+	// Where the world map's relief is shaded from: [0] the direction now, [1] the direction
+	// its vertex colours were baked with. w of the first weighs the correction between them,
+	// and nought is the switch-off - what an engine that never heard of this sends, what
+	// every scene but the map sends, and what the map itself sends while its sun stands
+	// still. See get_map_relief_shading.
+	float4 vWse2MapRelief[2] = {{0.0f, 0.0f, -1.0f, 0.0f}, {0.0f, 0.0f, -1.0f, 0.0f}};
 	// Alpha to coverage is running for this draw, so the alpha a shader that cuts itself
 	// out writes is read as how much of the pixel it covers. Leaves and grass never go
 	// through the alpha test - they clip against a threshold of their own - so without
@@ -6894,6 +6900,50 @@ DEFINE_LIGHTING_TECHNIQUE(grass, 0, 0, 0, 0, 0)
 /////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////
 #ifdef MAP_SHADERS
 
+// How much to scale the relief shading that is already in this vertex's colour, so that it
+// becomes the shading for the hour it is now.
+//
+// populateMap works out max(N . L, 0) squared for every vertex of the world map and multiplies
+// it into the colour, once, from wherever the sun stood when the map was built - and the map
+// is built once per process. So the shadows in the shadow map follow the clock, and the fine
+// detail the normal map adds in the pixel shader follows it too, while the large form of the
+// relief is lit from the same side at midnight as at noon. On the flat that goes unnoticed -
+// the median face of Calradia leans five degrees and the square of a cosine near one hardly
+// moves - but a mountainside stays bright with the sun behind it.
+//
+// A ratio, not a replacement, and that is what keeps this cheap in every sense. The baked
+// value does not sit alone in that colour: the ground's noise is in there, the darkening
+// towards the sea, the river's green, and the snow layer's flat white which is written OVER
+// the shading rather than under it. Dividing the baked term out and multiplying the live one
+// in reproduces albedo * shading(now) exactly, for every one of those, and asks the engine to
+// change nothing about the bake - so a module with its own effect goes on seeing the colours
+// it always saw, and an older engine beside a newer effect sends nought in w and gets them
+// too.
+//
+// The division is safe by construction: the engine's expression has a floor of 0.1 under it,
+// so the denominator cannot approach zero, and the quotient is bounded by ten.
+//
+// The one place this shows where vanilla shaded nothing is the snow layer, whose colour is
+// replaced by a flat 0.9 after the multiply and therefore carries no baked term to undo. The
+// ratio lands on it as shading it never had. Snowy ground is nearly level, so it sits within
+// a fifth of one over the day; a steep snowy face can go brighter, and the saturate() every
+// one of these vertex shaders already ends with is what catches that.
+float get_map_relief_shading(float3 vWorldN)
+{
+#if defined (SHADER_MODEL_3)
+	float2 n_dot_l = saturate(float2(dot(vWorldN, -vWse2MapRelief[0].xyz),
+									 dot(vWorldN, -vWse2MapRelief[1].xyz)));
+	// The engine's own expression, twice over: min(lightAmount * 1.3 + 0.1, 1).
+	float2 shading = min(n_dot_l * n_dot_l * 1.3f + 0.1f, 1.0f);
+
+	return lerp(1.0f, shading.x / shading.y, vWse2MapRelief[0].w);
+#else
+	// Model 2 keeps the baked shading and is sent nothing. The folded constant leaves the
+	// four map vertex shaders byte for byte as they were, and the map looks as it always has.
+	return 1.0f;
+#endif
+}
+
 //---
 struct VS_OUTPUT_MAP
 {
@@ -6938,6 +6988,15 @@ VS_OUTPUT_MAP vs_main_map(uniform const int PcfMode, float4 vPosition : POSITION
 	//shadow mapping variables
 	float wNdotSun = saturate(dot(vWorldN, -vSunDir));
 	Out.SunLight = (wNdotSun) * vSunColor * vMaterialColor * vColor;
+
+	// Both products, because vColor carries the baked shading into both of them in this
+	// technique. Only rgb: the alpha of the vertex colour is how the map's layers blend over
+	// one another, and the bake never touched it either.
+	float map_relief = get_map_relief_shading(vWorldN);
+
+	Out.Color.rgb *= map_relief;
+	Out.SunLight.rgb *= map_relief;
+
 	if (PcfMode != PCF_NONE)
 	{
 		float4 ShadowPos = mul(matSunViewProj, vWorldPos);
@@ -7049,6 +7108,10 @@ VS_OUTPUT_MAP_BUMP vs_main_map_bump(uniform const int PcfMode, float4 vPosition 
 	//apply material color
 	//	Out.Color = min(1, vMaterialColor * vColor * diffuse_light);
 	Out.Color = (vMaterialColor * vColor * diffuse_light);
+	// The only product vColor reaches in this technique: ps_main_map_bump builds its sun term
+	// without the vertex colour, on purpose. Ahead of the debug override below, so that view
+	// stays the lamps alone.
+	Out.Color.rgb *= get_map_relief_shading(vWorldN);
 
 #if defined (SHADER_MODEL_3)
 	// The lamps alone. Most of what stands in a tavern is drawn by this technique, not
@@ -7169,6 +7232,9 @@ VS_OUTPUT_MAP_MOUNTAIN vs_map_mountain(uniform const int PcfMode, float4 vPositi
 	//apply material color
 	//	Out.Color = min(1, vMaterialColor * vColor * diffuse_light);
 	Out.Color = (vMaterialColor * vColor * diffuse_light);
+	// The sun term below carries no vertex colour, so the colour is the only product the
+	// bake reaches here.
+	Out.Color.rgb *= get_map_relief_shading(vWorldN);
 
 	//shadow mapping variables
 	float wNdotSun = saturate(dot(vWorldN, -vSunDir));
@@ -7283,6 +7349,9 @@ VS_OUTPUT_MAP_MOUNTAIN_BUMP vs_map_mountain_bump(uniform const int PcfMode, floa
 	//apply material color
 	//	Out.Color = min(1, vMaterialColor * vColor * diffuse_light);
 	Out.Color = (vMaterialColor * vColor * diffuse_light);
+	// As above, and this is the technique the mountains themselves are drawn with - the one
+	// the whole correction is for.
+	Out.Color.rgb *= get_map_relief_shading(vWorldN);
 
 	//shadow mapping variables
 	//float wNdotSun = saturate(dot(vWorldN, -vSunDir));
