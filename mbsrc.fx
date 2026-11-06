@@ -545,6 +545,10 @@
 	// the bit. See the comment where it is used - the attenuation it undoes was protection
 	// against a photograph of a sunny day, and the baked cube does not need protecting.
 	float fSkyReflectionMirror = 0.0f;
+	// How much of a lamp reaches the highlight on a weapon. Zero is what this family did
+	// before - its highlight came from the sun alone - so an engine that does not set it
+	// leaves the arsenal exactly as it was.
+	float fWeaponLampSpecular = 0.0f;
 	// How far through a change of probe the engine is, counted backwards: one at the moment
 	// the cube is exchanged and nothing once the crossing is done.
 	//
@@ -3636,6 +3640,17 @@ struct VS_OUTPUT_ENVMAP_SPECULAR
 	// And the cosine between the normal and the view in w, for the Fresnel of the mirror
 	// path. It costs nothing: the register was a float3 with its fourth component idle.
 	float4 WorldReflect         : TEXCOORD5;
+	// What the lamps put on this surface, kept apart from vSpecular because the pixel
+	// shader multiplies that one by the SUN's shadow term. A torch lights precisely what
+	// the sun does not reach, so riding along there meant being darkened by the absence of
+	// the very thing the lamp is standing in for - measured, and the symptom was a test
+	// colour that appeared in moonlight and nowhere near the flame.
+	//
+	// A register of its own rather than three spare components scattered over two others:
+	// this structure stands at eight of the ten inputs, which is room this family has and
+	// the standard one does not, and an rgb split across TEXCOORD3.zw and TEXCOORD4.w would
+	// be unreadable for no saving that matters here.
+	float3 LampSpecular         : TEXCOORD6;
 #endif
 };
 VS_OUTPUT_ENVMAP_SPECULAR vs_envmap_specular(uniform const int PcfMode, float4 vPosition : POSITION, float3 vNormal : NORMAL, float2 tc : TEXCOORD0, float4 vColor : COLOR0)
@@ -3687,6 +3702,18 @@ VS_OUTPUT_ENVMAP_SPECULAR vs_envmap_specular(uniform const int PcfMode, float4 v
 	float3 fSpecular = spec_coef * vSunColor * vSpecularColor * pow( saturate( dot( vHalf, vWorldN) ), fMaterialPower);
 	Out.vSpecular = fSpecular;
 	Out.vSpecular *= vColor.rgb;
+#if defined (SHADER_MODEL_3)
+	// The lamps, which this family has never had: its highlight is worked out from the sun
+	// alone, and indoors the engine paints the sun black, so a blade among torches took
+	// their light in its diffuse half - that half has always summed them - and reflected
+	// none of it. The function is the one two other families already call from their vertex
+	// shaders, and exclude_0 is false here because there is no per pixel path for the
+	// strongest lamp in this family to double.
+	//
+	// Not added into vSpecular, and not multiplied by the vertex colour: see LampSpecular.
+	Out.LampSpecular = calculate_point_lights_specular(vWorldPos.xyz, vWorldN, relative_cam_pos, false).rgb
+		* fWeaponLampSpecular;
+#endif
 
 	envpos.x = (tempvec.y);// + tempvec.x);
 	envpos.y = tempvec.z;
@@ -3814,6 +3841,18 @@ VS_OUTPUT_ENVMAP_SPECULAR vs_envmap_specular_Instanced(uniform const int PcfMode
 	float3 fSpecular = spec_coef * vSunColor * vSpecularColor * pow( saturate( dot( vHalf, vWorldN) ), fMaterialPower);
 	Out.vSpecular = fSpecular;
 	Out.vSpecular *= vColor.rgb;
+#if defined (SHADER_MODEL_3)
+	// The lamps, which this family has never had: its highlight is worked out from the sun
+	// alone, and indoors the engine paints the sun black, so a blade among torches took
+	// their light in its diffuse half - that half has always summed them - and reflected
+	// none of it. The function is the one two other families already call from their vertex
+	// shaders, and exclude_0 is false here because there is no per pixel path for the
+	// strongest lamp in this family to double.
+	//
+	// Not added into vSpecular, and not multiplied by the vertex colour: see LampSpecular.
+	Out.LampSpecular = calculate_point_lights_specular(vWorldPos.xyz, vWorldN, relative_cam_pos, false).rgb
+		* fWeaponLampSpecular;
+#endif
 
 	envpos.x = (tempvec.y);// + tempvec.x);
 	envpos.y = tempvec.z;
@@ -4034,6 +4073,12 @@ PS_OUTPUT ps_envmap_specular(VS_OUTPUT_ENVMAP_SPECULAR In, uniform const int Pcf
 		//		sun_amount *= sun_amount;
 		float4 vcol = In.Color;
 		vcol.rgb += (In.SunLight.rgb + fSpecular) * sun_amount;
+#if defined (SHADER_MODEL_3)
+		// Outside the sun's shadow term on purpose - a lamp is not the sun, and what it
+		// lights is exactly what the sun does not reach. Gated by the same specular map as
+		// the rest, so a blade drawn dull stays dull.
+		vcol.rgb += specTexture * In.LampSpecular;
+#endif
 		Output.RGBColor = (texColor * vcol);
 		ENVMAP_TAKE_THE_REFLECTED_SHARE(Output.RGBColor.rgb);
 		Output.RGBColor.rgb += ENVMAP_REFLECTION(In.SunLight * sun_amount + 0.3f);
@@ -4042,6 +4087,9 @@ PS_OUTPUT ps_envmap_specular(VS_OUTPUT_ENVMAP_SPECULAR In, uniform const int Pcf
 	{
 		float4 vcol = In.Color;
 		vcol.rgb += (In.SunLight.rgb + fSpecular);
+#if defined (SHADER_MODEL_3)
+		vcol.rgb += specTexture * In.LampSpecular;
+#endif
 		Output.RGBColor = (texColor * vcol);
 		ENVMAP_TAKE_THE_REFLECTED_SHARE(Output.RGBColor.rgb);
 		Output.RGBColor.rgb += ENVMAP_REFLECTION(In.SunLight + 0.3f);
