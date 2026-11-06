@@ -554,3 +554,160 @@ technique postFX_godrays_show	{ pass P0 { VertexShader = vs_main_postFX_compiled
 
 #endif
 #endif
+
+////////////////////////////////////////////////////////////////////////////////////
+// SMAA 1x, beside FXAA rather than in place of it.
+//
+// What it buys. FXAA decides what an edge is from one pixel's neighbourhood and then
+// blurs across it, so whatever it mistook for an edge is softened too - lettering on a
+// banner, the weave of cloth, the grain of a wall. SMAA finds an edge, walks along it
+// to learn how long it is and where it ends, and reads the coverage of the line that
+// edge belongs to out of a precomputed table. What it then blends is the area that line
+// actually covers, so a straight edge comes out close to what multisampling would give
+// while everything that is not an edge is left where it was.
+//
+// Three passes against FXAA's one: edges, blending weights, and the blend. That is the
+// whole of the price, and it is why this is a third entry in the same list rather than a
+// replacement - the player chooses between quick and soft, and dearer and sharp.
+//
+// The two tables are not generated here. They are the reference implementation's own
+// AreaTex and SearchTex, which the engine carries as byte arrays and uploads at device
+// restore: the area table is an integral an offline tool computes, and recomputing it
+// would be a source of silent error for no gain. Nothing ships as a file.
+//
+// Self contained and looked up by name, like the occlusion above, so a module's own
+// postFX.fx gets this from the include alone and none of its own techniques change.
+#if PS_3 && SMAA
+
+// Everything SMAA wants to know about the target, taken from the vector the engine
+// already sends per node. Written as an expression rather than as a new uniform on
+// purpose: all four components depend on uniforms alone, so the effect works them out
+// once on the processor and the shader sees four constants. Per node is what is wanted -
+// the edge pass and the weight pass run at full resolution here, but the expression
+// follows whatever viewport the node was given rather than assuming.
+#define SMAA_RT_METRICS float4(g_HalfPixel_ViewportSizeInv.z, g_HalfPixel_ViewportSizeInv.w, 1.0f / g_HalfPixel_ViewportSizeInv.z, 1.0f / g_HalfPixel_ViewportSizeInv.w)
+#define SMAA_HLSL_3 1
+
+// Three steps to sit beside FXAA's three. Low is left out: it is sixty per cent of the
+// quality, and a player who wants cheap already has FXAA, which is cheaper than any
+// SMAA.
+#if SMAA == 1
+#define SMAA_PRESET_MEDIUM 1
+#elif SMAA == 2
+#define SMAA_PRESET_HIGH 1
+#else
+#define SMAA_PRESET_ULTRA 1
+#endif
+
+#include "SMAA.hlsl"
+
+// The half texel the engine's own post effect vertex shader adds is not cosmetic here
+// and must survive. On this interface a screen quad maps pixel centres to texel corners,
+// so the offset is what puts a fetch on a texel centre - and SMAA then works out pixcoord
+// as texcoord times the viewport, which has to come out as a pixel centre or the table
+// lookups are half a pixel out along both axes.
+
+struct VS_OUT_SMAA_EDGES
+{
+	float4 Pos		: POSITION;
+	float2 Tex		: TEXCOORD0;
+	float4 Offset[3]: TEXCOORD1;
+};
+
+VS_OUT_SMAA_EDGES vs_main_postFX_smaa_edges(float4 pos: POSITION)
+{
+	VS_OUT_SMAA_EDGES Out;
+
+	Out.Pos = pos;
+	Out.Tex = (float2(pos.x, -pos.y) * 0.5f + 0.5f) + g_HalfPixel_ViewportSizeInv.xy;
+	SMAAEdgeDetectionVS(Out.Tex, Out.Offset);
+
+	return Out;
+}
+
+// Luma rather than colour. The reference recommends it, it is the cheaper of the two,
+// and the input here is the final low dynamic range image in gamma space - which is what
+// SMAA was written to read. A colour detector would catch edges between two patches of
+// equal brightness; there are few of those in this game and they are not what the eye
+// catches on.
+//
+// This one discards where there is no edge, which is the reference's own behaviour, and
+// it is why the target it writes has to be cleared each frame: a discarded pixel keeps
+// what was there before. The engine clears it.
+float4 ps_main_postFX_smaa_edges(VS_OUT_SMAA_EDGES In) : COLOR
+{
+	return float4(SMAALumaEdgeDetectionPS(In.Tex, In.Offset, postFX_sampler0), 0.0f, 0.0f);
+}
+
+struct VS_OUT_SMAA_WEIGHTS
+{
+	float4 Pos		: POSITION;
+	float2 Tex		: TEXCOORD0;
+	float2 PixCoord	: TEXCOORD1;
+	float4 Offset[3]: TEXCOORD2;
+};
+
+VS_OUT_SMAA_WEIGHTS vs_main_postFX_smaa_weights(float4 pos: POSITION)
+{
+	VS_OUT_SMAA_WEIGHTS Out;
+
+	Out.Pos = pos;
+	Out.Tex = (float2(pos.x, -pos.y) * 0.5f + 0.5f) + g_HalfPixel_ViewportSizeInv.xy;
+	SMAABlendingWeightCalculationVS(Out.Tex, Out.PixCoord, Out.Offset);
+
+	return Out;
+}
+
+// The search table goes on sampler 4 because that is the one stage of the five the
+// engine filters by point rather than linearly. It matters: the pass reads a search
+// length out of that table by what amounts to an index, and a filtered read between two
+// entries is a length that belongs to neither. The area table, on the other hand, HAS to
+// be linear - the coverage it holds is a continuous function and the lookup is meant to
+// interpolate.
+//
+// The last argument is the subsample index, which is zero for SMAA 1x: it exists for the
+// temporal and multisampled variants, neither of which is in play.
+float4 ps_main_postFX_smaa_weights(VS_OUT_SMAA_WEIGHTS In) : COLOR
+{
+	return SMAABlendingWeightCalculationPS(In.Tex, In.PixCoord, In.Offset,
+		postFX_sampler0, postFX_sampler1, postFX_sampler4, float4(0.0f, 0.0f, 0.0f, 0.0f));
+}
+
+struct VS_OUT_SMAA_BLEND
+{
+	float4 Pos		: POSITION;
+	float2 Tex		: TEXCOORD0;
+	float4 Offset	: TEXCOORD1;
+};
+
+VS_OUT_SMAA_BLEND vs_main_postFX_smaa_blend(float4 pos: POSITION)
+{
+	VS_OUT_SMAA_BLEND Out;
+
+	Out.Pos = pos;
+	Out.Tex = (float2(pos.x, -pos.y) * 0.5f + 0.5f) + g_HalfPixel_ViewportSizeInv.xy;
+	SMAANeighborhoodBlendingVS(Out.Tex, Out.Offset);
+
+	return Out;
+}
+
+float4 ps_main_postFX_smaa_blend(VS_OUT_SMAA_BLEND In) : COLOR
+{
+	return SMAANeighborhoodBlendingPS(In.Tex, In.Offset, postFX_sampler0, postFX_sampler1);
+}
+
+// And the edges on their own, for looking at. Red and green are the two axes of the edge
+// mask, so a vertical silhouette lights one channel and a horizontal one the other; what
+// has to be judged here is that the mask follows silhouettes and NOT the inside of a
+// texture, because everything the mask covers is what the blend is allowed to touch.
+float4 ps_main_postFX_smaa_show(float2 texCoord: TEXCOORD0) : COLOR
+{
+	return float4(tex2D(postFX_sampler1, texCoord).rg, 0.0f, 1.0f);
+}
+
+technique postFX_smaa_edges	{ pass P0 { VertexShader = compile vs_3_0 vs_main_postFX_smaa_edges(); PixelShader = compile ps_3_0 ps_main_postFX_smaa_edges(); } }
+technique postFX_smaa_weights	{ pass P0 { VertexShader = compile vs_3_0 vs_main_postFX_smaa_weights(); PixelShader = compile ps_3_0 ps_main_postFX_smaa_weights(); } }
+technique postFX_smaa_blend	{ pass P0 { VertexShader = compile vs_3_0 vs_main_postFX_smaa_blend(); PixelShader = compile ps_3_0 ps_main_postFX_smaa_blend(); } }
+technique postFX_smaa_show	{ pass P0 { VertexShader = vs_main_postFX_compiled; PixelShader = compile ps_3_0 ps_main_postFX_smaa_show(); } }
+
+#endif
