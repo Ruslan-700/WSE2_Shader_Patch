@@ -307,6 +307,15 @@
 	//
 	// Zero in xy is still air, which is what an engine that does not know this sends.
 	float4 vWse2FloraWind = {0.0f, 0.0f, 0.0f, 0.0f};
+	// Which way the weather is going, as a unit vector on the ground. The gust pattern
+	// travels along it, a plant leans along it, and the swell runs with it. Before this each
+	// of the three ran along a world axis, so the rain could be slanting one way while the
+	// grass leaned another.
+	//
+	// (1, 0) is exactly the behaviour that was there before and is what an engine that does
+	// not set this leaves behind - the projections below come out as the world x and y they
+	// used to be, to the bit.
+	float2 vWse2WeatherDir = {1.0f, 0.0f};
 	// Here rather than among the shader model 3 parameters, and deliberately - the same
 	// reason the height fog sits here. This is reached through a script operation, and an
 	// operation that silently does nothing for a player on model 2 is a trap rather than a
@@ -1032,7 +1041,25 @@ float3 flora_translucency(const float3 vWorldPos)
 
 float3 calc_flora_wind(float2 world_xy, float weight)
 {
-	float2 phase = world_xy * vWse2FloraWind.z + time_var * vWse2FloraWind.w;
+	// Everything below works in the weather's frame rather than the world's: one axis along
+	// the way the wind is going and one across it. At the default direction (1, 0) the two
+	// projections ARE the world x and y, so the frame costs two dot products and no more.
+	//
+	// It is NOT the old picture to the bit even then, and the earlier note here saying so was
+	// wrong: the time term below has since changed sign, so at the default direction the gust
+	// pattern now rolls towards +x where it used to roll towards -x. Nothing can tell the
+	// difference, because an axis with no direction has no right way round - which is exactly
+	// why the sign went unnoticed until the weather gave the axis a direction.
+	float2 along = vWse2WeatherDir;
+	float2 across = float2(-along.y, along.x);
+	float2 ground = float2(dot(world_xy, along), dot(world_xy, across));
+
+	// Time is SUBTRACTED, and that is the whole of which way the wind blows. A point of
+	// constant phase in sin(k*s + w*t) travels at -w/k, so adding time rolls the gust
+	// pattern backwards along the axis - upwind. While the axis was the world x this meant
+	// nothing and nobody could tell; a direction gives the sign a meaning, and the gust has
+	// to roll the way the weather is going or it reads as disagreeing with the rain.
+	float2 phase = ground * vWse2FloraWind.z - time_var * vWse2FloraWind.w;
 
 	// THE TREMBLE. The gust alone is one slow pattern eleven metres across, so a whole crown
 	// leans as a single block - which is what a tree does in a gale and not what a tree does
@@ -1082,10 +1109,15 @@ float3 calc_flora_wind(float2 world_xy, float weight)
 	// Written from the travel of a fully weighted vertex and then weighted once, because the
 	// drop is linear in the weight while the square of the per-vertex travel would be cubic.
 	// At the default travel that is 2.4 cm at the tip, the 6% the stretch was adding.
-	float2 tremble = world_xy * (vWse2FloraWind.z * 4.0f) + time_var * (vWse2FloraWind.w * 2.0f);
+	float2 tremble = ground * (vWse2FloraWind.z * 4.0f) - time_var * (vWse2FloraWind.w * 2.0f);
 
-	float2 move = vWse2FloraWind.xy * (0.8f * float2(sin(phase.x), cos(phase.y * 0.5f))
-	                                 + 0.2f * float2(sin(tremble.y), cos(tremble.x)));
+	float2 amount = vWse2FloraWind.xy * (0.8f * float2(sin(phase.x), cos(phase.y * 0.5f))
+	                                   + 0.2f * float2(sin(tremble.y), cos(tremble.x)));
+
+	// x travels with the wind and y across it, which is why xy were ever a pair with the
+	// second half the size of the first: the lean goes with the gust and the recovery is
+	// sideways to it.
+	float2 move = along * amount.x + across * amount.y;
 
 	return float3(move, -dot(move, move) * 1.25f) * weight;
 }
@@ -2280,7 +2312,22 @@ VS_OUTPUT_WATER vs_main_water(float4 vPosition : POSITION, float3 vNormal : NORM
 		* (1.0f - vCalmness.a * vWse2WaveMotion.w);
 	float2 wave_sin, wave_cos;
 
-	sincos(vWaveWorld.xy * vWse2WaveInfo.zw + time_var * vWse2WaveMotion.xy, wave_sin, wave_cos);
+	// In the weather's frame, exactly as the wind is: one swell running the way the weather
+	// goes and the cross swell at right angles to it. At the default direction (1, 0) the
+	// pair is the world x and y the two sinusoids always used.
+	//
+	// The amplitudes are no longer equal, and that is deliberate: two equal sines crossed at
+	// a right angle make a lattice, not a swell, and its visible crest runs at 45 degrees
+	// between them - so the sea expressed no direction at all while the grass ran downwind.
+	// The engine now sends three parts along and one across, summing to the same half height.
+	float2 wave_along = vWse2WeatherDir;
+	float2 wave_across = float2(-wave_along.y, wave_along.x);
+	float2 wave_ground = float2(dot(vWaveWorld.xy, wave_along), dot(vWaveWorld.xy, wave_across));
+
+	// Minus, for the reason spelled out in calc_flora_wind: with time added the crests
+	// travel backwards along the axis, so the sea ran upwind. The slope below is unaffected -
+	// it is the derivative in s, and only the time term changed sign.
+	sincos(wave_ground * vWse2WaveInfo.zw - time_var * vWse2WaveMotion.xy, wave_sin, wave_cos);
 
 	float wave_height = dot(vWse2WaveInfo.xy, wave_sin) * wave_fade;
 
@@ -2290,7 +2337,10 @@ VS_OUTPUT_WATER vs_main_water(float4 vPosition : POSITION, float3 vNormal : NORM
 	// and leaves the normal pointing straight up, so its water changes shape without
 	// changing how it catches the light - the wave is in the silhouette only. One cosine
 	// each, already in hand from the sincos above, makes the surface tilt as well.
-	vNormal.xy -= vWse2WaveInfo.xy * vWse2WaveInfo.zw * wave_cos * wave_fade;
+	// The slope goes back into the world through the same pair of axes it was measured in.
+	float2 wave_slope = vWse2WaveInfo.xy * vWse2WaveInfo.zw * wave_cos * wave_fade;
+
+	vNormal.xy -= wave_along * wave_slope.x + wave_across * wave_slope.y;
 	vNormal = normalize(vNormal);
 
 	Out.Pos = mul(matWorldViewProj, vPosition);

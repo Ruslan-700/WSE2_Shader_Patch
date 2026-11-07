@@ -39,6 +39,10 @@ float alpha_ref;
 float4x4 matWorld;
 float time_var;
 float4 vWse2FloraWind = {0.0f, 0.0f, 0.0f, 0.0f};
+// Which way the weather is going, as a unit vector on the ground. Copied from mbsrc.fx along
+// with the function that reads it; (1, 0) is the world-aligned behaviour that was there
+// before, to the bit.
+float2 vWse2WeatherDir = {1.0f, 0.0f};
 
 texture earlyz_alphatest_texture;
 
@@ -58,7 +62,25 @@ struct VS_OUTPUT_EARLYZ
 // be touched with it, or the silhouette and the mesh part company.
 float3 calc_flora_wind(float2 world_xy, float weight)
 {
-	float2 phase = world_xy * vWse2FloraWind.z + time_var * vWse2FloraWind.w;
+	// Everything below works in the weather's frame rather than the world's: one axis along
+	// the way the wind is going and one across it. At the default direction (1, 0) the two
+	// projections ARE the world x and y, so the frame costs two dot products and no more.
+	//
+	// It is NOT the old picture to the bit even then, and the earlier note here saying so was
+	// wrong: the time term below has since changed sign, so at the default direction the gust
+	// pattern now rolls towards +x where it used to roll towards -x. Nothing can tell the
+	// difference, because an axis with no direction has no right way round - which is exactly
+	// why the sign went unnoticed until the weather gave the axis a direction.
+	float2 along = vWse2WeatherDir;
+	float2 across = float2(-along.y, along.x);
+	float2 ground = float2(dot(world_xy, along), dot(world_xy, across));
+
+	// Time is SUBTRACTED, and that is the whole of which way the wind blows. A point of
+	// constant phase in sin(k*s + w*t) travels at -w/k, so adding time rolls the gust
+	// pattern backwards along the axis - upwind. While the axis was the world x this meant
+	// nothing and nobody could tell; a direction gives the sign a meaning, and the gust has
+	// to roll the way the weather is going or it reads as disagreeing with the rain.
+	float2 phase = ground * vWse2FloraWind.z - time_var * vWse2FloraWind.w;
 
 	// THE TREMBLE. The gust alone is one slow pattern eleven metres across, so a whole crown
 	// leans as a single block - which is what a tree does in a gale and not what a tree does
@@ -108,10 +130,15 @@ float3 calc_flora_wind(float2 world_xy, float weight)
 	// Written from the travel of a fully weighted vertex and then weighted once, because the
 	// drop is linear in the weight while the square of the per-vertex travel would be cubic.
 	// At the default travel that is 2.4 cm at the tip, the 6% the stretch was adding.
-	float2 tremble = world_xy * (vWse2FloraWind.z * 4.0f) + time_var * (vWse2FloraWind.w * 2.0f);
+	float2 tremble = ground * (vWse2FloraWind.z * 4.0f) - time_var * (vWse2FloraWind.w * 2.0f);
 
-	float2 move = vWse2FloraWind.xy * (0.8f * float2(sin(phase.x), cos(phase.y * 0.5f))
-	                                 + 0.2f * float2(sin(tremble.y), cos(tremble.x)));
+	float2 amount = vWse2FloraWind.xy * (0.8f * float2(sin(phase.x), cos(phase.y * 0.5f))
+	                                   + 0.2f * float2(sin(tremble.y), cos(tremble.x)));
+
+	// x travels with the wind and y across it, which is why xy were ever a pair with the
+	// second half the size of the first: the lean goes with the gust and the recovery is
+	// sideways to it.
+	float2 move = along * amount.x + across * amount.y;
 
 	return float3(move, -dot(move, move) * 1.25f) * weight;
 }
