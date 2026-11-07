@@ -636,6 +636,19 @@
 	// module with its own effect does not declare this either, is answered no, and keeps
 	// the depth texture it has always had.
 	float2 vWse2FoliageClip = {0.05f, 0.1f};
+	// How far the loose ends of a head of hair swing, one being the amplitude this was tuned
+	// at - about a centimetre at the tip of a long lock. Zero is retail to the bit: the hair
+	// stands welded to the skull, which is what an engine that never heard of this leaves
+	// behind.
+	//
+	// Declared in BOTH shader models on purpose, and so the seventh deliberate break in the
+	// byte for byte agreement of the model 2 build. The reason is that hair standing still
+	// on a walking man reads as dead, and which of two shader models a player's card happens
+	// to take is no ground for giving one of them a dead head. It costs a dozen vertex
+	// instructions on a single shader, which even the hardware that ends up on model 2 will
+	// not notice - Viking Conquest, where this comes from, compiles the same thing at
+	// vs_2_0.
+	float fWse2HairSway = 0.0f;
 #if defined (SHADER_MODEL_3)
 	// Blood decals, in the skeleton's bind pose, four float4 each:
 	//   [0] xyz the point,         w 1 / radius
@@ -5848,6 +5861,60 @@ VS_OUTPUT_HAIR vs_hair_aniso (uniform const int PcfMode, VS_INPUT_HAIR In)
 {
 	INITIALIZE_OUTPUT(VS_OUTPUT_HAIR, Out);
 
+	// Hair that hangs is hair that moves. This mesh is rigid - the family is carried by the
+	// head bone and skinned by nothing - so without this a running man's hair is welded to
+	// his skull, and little in a frame reads as dead quite so loudly as that.
+	//
+	// Object space here IS head space: x across, y up, and the whole family of head meshes
+	// shares it. The two numbers come off male_head, which the face generator builds every
+	// head from - crown at y = 0.248, neck stub down to -0.079, so a head of 23 cm puts the
+	// CHIN at about y = 0.02. Anything above that line is hair lying against the skull, and
+	// the one thing it must never do is travel.
+	//
+	// Hence a ramp that is nought at the chin and whole only 12 cm below it, which is hair
+	// hanging at the shoulder. What that comes to on the fourteen stock hairstyles:
+	//
+	//   man_hair_m (short)   weight 0.00 at its lowest vertex - a short cut does not move
+	//   man_hair_o, _s       0.02 and 0.09 - a nape, still to the eye
+	//   woman_hair_q, _s     0.24 and 0.21 - hair ending at the jaw, barely
+	//   woman_hair_n, _t     1.00 at the tips, 0.18 averaged over the mesh
+	//
+	// The first draft of this put the line at the MOUTH and reached full strength at the
+	// chin, on a guess about where the chin was. Twelve of the fourteen styles then swung at
+	// full amplitude, a third of every head of hair was in motion, and it read exactly as it
+	// was - hair floating over the skull, with a crown braid sliding around the head like a
+	// loose lock. Only the ends may move. If this ever needs retuning, retune it against
+	// male_head and not against a hairstyle.
+	//
+	// A ramp and not a threshold: a hard cut moves one vertex a centimetre and leaves its
+	// neighbour standing, and that join is a seam. The ramp costs one instruction.
+	float hang = saturate((0.02f - In.vPosition.y) * 8.0f);
+
+	// The phase runs along the lock, so a tip trails its root rather than the whole thing
+	// travelling as one board - but only JUST. Five radians per metre spreads about one
+	// radian over the longest hair in the game, which is a lag and not a wave.
+	//
+	// That number started at twenty five, copied from the module this idea came from, and it
+	// was wrong for the same reason on every braided hairstyle: a quarter of a metre of hair
+	// then carries most of a full cycle, so the strand UNDULATES. Loose hair can take that -
+	// it is a mass of separate strands and nobody reads a shape into it. A thick plait is one
+	// stiff rope, and a stiff rope that ripples looks like rubber. Stiffness here is a
+	// FREQUENCY, not an amplitude: the whole hanging length has to travel together.
+	//
+	// The two halves run at different rates in TIME (2.0 and 1.7) rather than in space, so
+	// the sideways and the fore-and-aft swings drift through each other over about twenty
+	// seconds and the motion never settles into a metronome - without costing the strand its
+	// stiffness, which is what differing in space would have cost.
+	float3 sway;
+	sway.x = 0.0100f * sin(5.0f * In.vPosition.y + 2.0f * time_var) * hang;
+	sway.y = 0.0f;
+	sway.z = 0.0080f * sin(4.0f * In.vPosition.y + 1.7f * time_var) * hang;
+
+	// Before everything, so lighting, shadow coordinates and fog all see where the hair
+	// actually is. The normal is left alone on purpose: a centimetre of travel turns it by a
+	// degree or two, and paying for a recomputed basis to express that would be silly.
+	In.vPosition.xyz += sway * fWse2HairSway;
+
 	Out.Pos = mul(matWorldViewProj, In.vPosition);
 
 	float4 vWorldPos = (float4)mul(matWorld,In.vPosition);
@@ -5855,6 +5922,14 @@ VS_OUTPUT_HAIR vs_hair_aniso (uniform const int PcfMode, VS_INPUT_HAIR In)
 
 	float3 P = mul(matWorldView, In.vPosition); //position in view space
 
+	// No ripple in the texture coordinate, and this is a thing that was tried and taken out
+	// rather than never considered. Sliding the texture sideways under the hair costs almost
+	// nothing and reads beautifully as strands moving - on loose hair. On a BRAID it reads as
+	// the weave crawling along the plait, because a braid is drawn as a band in the texture
+	// and the band is what slides. Unweighted it crawled a crown braid; weighted by hang it
+	// crawled a hanging plait instead, which is no better. The shader cannot tell a braid
+	// from a lock, Native's own hair set is full of braids, and a trick that fails on half
+	// the data is not a trick worth a third sine.
 	Out.Tex0 = In.tc;
 
 	float4 diffuse_light = vAmbientColor;
