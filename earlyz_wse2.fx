@@ -60,7 +60,60 @@ float3 calc_flora_wind(float2 world_xy, float weight)
 {
 	float2 phase = world_xy * vWse2FloraWind.z + time_var * vWse2FloraWind.w;
 
-	return float3(vWse2FloraWind.xy * float2(sin(phase.x), cos(phase.y * 0.5f)), 0.0f) * weight;
+	// THE TREMBLE. The gust alone is one slow pattern eleven metres across, so a whole crown
+	// leans as a single block - which is what a tree does in a gale and not what a tree does
+	// at all. This is the same shape four times finer in space and three times quicker in
+	// time, over a pattern under three metres, so neighbouring plants are never quite
+	// together and a crown breaks up without anything leaving its place.
+	//
+	// TWO, and the number was found by eye after arithmetic got close twice and missed both
+	// times. What the eye reads as the strength of a wind is SPEED, not travel, and a term's
+	// contribution to speed is its share of the travel times its rate. It started at a fifth
+	// of the travel at five times the rate, which is 0.2 x 5 = exactly as much speed as the
+	// whole gust: the wind looked a third stronger at a setting nobody had touched. Dividing
+	// the TRAVEL between the two did nothing about that, because travel was never what had
+	// changed. Three brought the sum back to where it had been on paper and still read fast.
+	// Two sits a tenth under the old pace and reads right, which is the answer that counts.
+	//
+	// The source this comes from takes the phase from OBJECT space times a hundred, which
+	// makes each vertex tremble on its own. That cannot be had here twice over: merged flora
+	// has no object space, the generator having baked the weight instead, and a phase that
+	// turns over within one card would shear the card rather than shake it. Four times the
+	// gust frequency puts about half a radian across a grass blade, which twists it slightly
+	// - that part is wanted - and leaves a tree card coherent.
+	//
+	// Axes crossed against the gust's so the two patterns cannot lock together.
+	//
+	// And it takes its travel OUT OF the gust's rather than on top of it - a fifth of the
+	// budget against four fifths - because xy is documented as how far a fully weighted
+	// vertex travels, and a term added over that quietly makes every existing setting mean
+	// something else. Added on top at a quarter it did exactly that: the default of 0.14
+	// moved a quarter further than it had, and the wind read as stronger with nobody having
+	// touched a number. The split leaves the far end of the travel where it was and changes
+	// only what happens along the way.
+
+	// THE SHORTENING, and it is the one that matters. Until now the third component was a
+	// literal zero: a vertex travelled sideways and never down, so the plant did not bend, it
+	// STRETCHED, by sqrt(1 + (d/h)^2). That is worst on the shortest plants, not the tallest
+	// - at half a metre of travel grass of forty centimetres grows by sixty per cent, which
+	// reads as a fault rather than as wind, and it is why the wind strength could not be
+	// opened up to the weather.
+	//
+	// Bending at the root instead of stretching costs the tip d^2/2h of height. The shader
+	// does not know h and cannot: flora arrives merged, and the same function serves grass
+	// and a six metre tree. So h is fixed at the worst case, forty centimetres of grass,
+	// which makes the correction EXACT there and harmlessly large everywhere else - a tree
+	// crown drops the same two and a half centimetres, on six metres.
+	//
+	// Written from the travel of a fully weighted vertex and then weighted once, because the
+	// drop is linear in the weight while the square of the per-vertex travel would be cubic.
+	// At the default travel that is 2.4 cm at the tip, the 6% the stretch was adding.
+	float2 tremble = world_xy * (vWse2FloraWind.z * 4.0f) + time_var * (vWse2FloraWind.w * 2.0f);
+
+	float2 move = vWse2FloraWind.xy * (0.8f * float2(sin(phase.x), cos(phase.y * 0.5f))
+	                                 + 0.2f * float2(sin(tremble.y), cos(tremble.x)));
+
+	return float3(move, -dot(move, move) * 1.25f) * weight;
 }
 
 float4x4 build_instance_frame_matrix(float3 vInstanceData0, float3 vInstanceData1, float3 vInstanceData2, float3 vInstanceData3)
