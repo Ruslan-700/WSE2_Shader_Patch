@@ -2516,10 +2516,26 @@ PS_OUTPUT ps_main_water( VS_OUTPUT_WATER In, uniform const bool use_high, unifor
 	// is the arithmetic doing for free what a second number would have done badly.
 	if (apply_depth && vWse2Rain.x > 0.0f)
 	{
+		// Both layers drift the way the weather is going. Before this the drift was
+		// time_var * SPEED - a SCALAR, broadcast into both coordinates - so the stipple
+		// always crawled along the diagonal of the texture whatever the rain was doing, and
+		// the second layer crawled back along it. The rain slants downwind and the swell
+		// runs downwind; the dimples the rain makes were the one thing going its own way.
+		//
+		// They still differ from each other, which is what keeps the pair from reading as a
+		// sliding texture: different scales, and the second drifting half again as fast, so
+		// it passes the first instead of locking to it.
+		//
+		// The water's own UV is a projection of world xy, so a direction in the world is the
+		// same direction here; a scener's water mesh with its own unwrapping would drift at
+		// an angle to the wind, and that is a cheaper error than carrying the world position
+		// into this shader to avoid it.
+		float2 rain_drift = vWse2WeatherDir * (time_var * WATER_RAIN_SPEED);
+
 		float2 rain_a = tex2D(NormalTextureSampler, In.Tex0.xy * WATER_RAIN_SCALE
-			+ time_var * WATER_RAIN_SPEED).ag;
+			+ rain_drift).ag;
 		float2 rain_b = tex2D(NormalTextureSampler, In.Tex0.xy * (WATER_RAIN_SCALE * 1.37f)
-			- time_var * (WATER_RAIN_SPEED * 1.6f)).ag;
+			+ rain_drift * 1.6f).ag;
 
 		normal.xy += (rain_a + rain_b - 1.0f) * vWse2Rain.x;
 		normal = normalize(normal);
