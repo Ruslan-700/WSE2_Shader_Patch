@@ -714,7 +714,7 @@ float foliage_coverage(float alpha, float threshold)
 // threshold of 0.05 a genuine alpha of 0.06 is multiplied twenty times, and whole bushes
 // come out glowing white while their neighbours stay normal, the premise holding for one
 // texture and not another.
-#define FOLIAGE_CUTOUT(c, t) clip((c).a - (t)); float foliage_cover = foliage_coverage((c).a, t); if (bAlphaCoverage) (c).rgb /= lerp(1.0f, max((c).a, 0.2f), fUnpremultiply);
+#define FOLIAGE_CUTOUT(c, t) clip((c).a - (t)); float foliage_cover = foliage_coverage((c).a, t); (c).rgb /= lerp(1.0f, max((c).a, 0.2f), fUnpremultiply);
 #define FOLIAGE_COVERAGE_OUT(a) if (bAlphaCoverage) (a) = foliage_cover;
 #else
 #define SHARPEN_ALPHA_TEST(a)
