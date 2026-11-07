@@ -316,6 +316,11 @@
 	// not set this leaves behind - the projections below come out as the world x and y they
 	// used to be, to the bit.
 	float2 vWse2WeatherDir = {1.0f, 0.0f};
+// How much of each colour a metre of this water absorbs. Beer's law, and the numbers are
+// solved by the engine from the very tint and visibility the underwater fog already uses, so
+// that looking down into the water and swimming under it agree with each other instead of
+// being two unrelated guesses. Zero absorbs nothing, which is the picture before this existed.
+float4 vWse2WaterAbsorb = {0.0f, 0.0f, 0.0f, 0.0f};
 	// Here rather than among the shader model 3 parameters, and deliberately - the same
 	// reason the height fog sits here. This is reached through a script operation, and an
 	// operation that silently does nothing for a player on model 2 is a trap rather than a
@@ -2635,6 +2640,17 @@ PS_OUTPUT ps_main_water( VS_OUTPUT_WATER In, uniform const bool use_high, unifor
 			else
 				refraction = tex2Dproj(ScreenTextureSampler, coord_start);
 			INPUT_OUTPUT_GAMMA(refraction.rgb);
+
+			// What the water took out of the light on its way up to the surface. The thickness
+			// is the one this block has already measured - how far the bottom lies behind the
+			// surface along the view - put back into metres, and the absorption per metre is
+			// solved by the engine from the same tint and visibility the underwater fog uses.
+			//
+			// This is the half of "under the water is darker" that the alpha above cannot do:
+			// alpha mixes towards one water colour, while absorption takes the colours apart,
+			// so two metres of clear water eat more red than blue and the bottom turns.
+			float water_thickness = (depth - In.Depth.x) / far_clip_Inv;
+			refraction.rgb *= exp(-max(water_thickness, 0.0f) * vWse2WaterAbsorb.rgb);
 	
 			Output.RGBColor.rgb = lerp(Output.RGBColor.rgb, refraction.rgb, /*0.145f * fog_fresnel_factor*/ saturate(1.0f - Output.RGBColor.w) * 0.55f);
 			if(Output.RGBColor.a>0.1f)

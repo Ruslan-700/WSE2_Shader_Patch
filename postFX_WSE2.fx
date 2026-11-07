@@ -198,6 +198,19 @@ technique postFX_postprocess { pass P0 { VertexShader = postprocess_vertex_shade
 
 float4 g_SSAO_Projection;	// xy: tan(fov/2) per axis, zw: far - near, and near
 float4 g_SSAO_Settings;		// x: radius in metres, y: strength, z: fog density, w: unused
+// The water surface as a plane, in the terms this pass works in: xyz turn a view space
+// position into its height above that plane, w being the camera's own height above it.
+//
+// The surface is NOT in the depth target - the foam and the refraction need what lies behind
+// it - so without this the occlusion worked out for a submerged bottom is drawn into a pixel
+// that shows the water over it, and drawn as crisply as if the water were not there.
+//
+// All zero is a scene with no water: the camera and every sample then sit exactly on the
+// plane, nothing is ever crossed, and the term stays at one.
+float4 g_SSAO_Water;
+// The medium in front of the surface, so the occlusion can be kept off its share of the pixel
+// rather than darkening it along with the surface it belongs to.
+float4 g_SSAO_FogColor;
 
 // How far the sampling disc may reach in texture coordinates, whatever the radius in metres
 // works out to. It grows as one over the distance, so close to a wall a half metre is
@@ -333,6 +346,31 @@ float4 ps_main_postFX_ssao(uniform const int numSamples, float2 texCoord: TEXCOO
 	// does not send it gets.
 	fade *= exp2(-length(P) * g_SSAO_Settings.z);
 
+	// And stopped altogether where water lies between, which the term above cannot see: that
+	// one fades by the medium the CAMERA is in, and a bottom under two metres of river is
+	// hidden by water while the camera breathes air.
+	//
+	// A fade by the water's own density was tried first and was far too gentle to matter -
+	// a metre of it leaves four fifths of the shading. The measurement that killed it also
+	// said why: what is wrong with occlusion drawn through water is not how DARK it is but
+	// how SHARP. The depth target holds no water surface - the foam and the refraction need
+	// what lies behind it - so the creases come out as crisp as if the water were not there,
+	// while everything else about that bottom is dimmed and smeared by it. Brightness cannot
+	// fix sharpness.
+	//
+	// So it ramps out over half a metre: occlusion survives where the water is a film over
+	// a wet stone and goes where it is a body of water. The same ramp covers the other
+	// direction, a hull seen from below, because the ray crosses the same surface.
+	//
+	// The column is taken vertically rather than along the ray. At a grazing angle that
+	// under-states the water crossed, which is the error worth having: it can only leave
+	// occlusion in, never invent it.
+	float sampleHeight = dot(P, g_SSAO_Water.xyz) + g_SSAO_Water.w;
+	float crossed = max(0.0f, -min(g_SSAO_Water.w, sampleHeight))
+		* step(g_SSAO_Water.w * sampleHeight, 0.0f);
+
+	fade *= saturate(1.0f - crossed * 2.0f);
+
 	// Both reasons to stop share the one early out, and the threshold is what the frame
 	// can show rather than zero: below a 255th of full strength the darkening does not
 	// exist in an eight bit channel. So there is still no line where it takes over, which
@@ -402,8 +440,26 @@ float4 ps_main_postFX_ssao_blur(uniform const float2 direction, float2 texCoord:
 float4 ps_main_postFX_ssao_apply(float2 texCoord: TEXCOORD0) : COLOR
 {
 	float4 color = tex2D(postFX_sampler0, texCoord);
+	float occlusion = tex2D(postFX_sampler1, texCoord).r;
 
-	color.rgb *= tex2D(postFX_sampler1, texCoord).r;
+	// The occlusion belongs to the SURFACE, and this pixel is that surface seen through
+	// whatever lies in front of it. Multiplying the whole pixel darkens the medium too,
+	// which is wrong wherever the medium is brighter than the thing it hides - under water
+	// above all, where a dark hull three metres off went on drawing its creases across a
+	// washed out blue.
+	//
+	// So the medium's share is taken out, the occlusion applied to what is left, and the
+	// share put back. Where the medium and the surface are of a brightness this comes to
+	// the same thing as multiplying, which is why the simpler form stood until a bright
+	// medium turned up. Density zero leaves no share at all and the two forms agree exactly.
+	float depth = tex2D(postFX_sampler2, texCoord).r;
+	float dist = depth * g_SSAO_Projection.z + g_SSAO_Projection.w;
+	float2 ndc = float2(texCoord.x * 2.0f - 1.0f, 1.0f - texCoord.y * 2.0f);
+	float3 P = float3(ndc.x * g_SSAO_Projection.x, ndc.y * g_SSAO_Projection.y, 1.0f) * dist;
+
+	float3 medium = g_SSAO_FogColor.rgb * (1.0f - exp2(-length(P) * g_SSAO_Settings.z));
+
+	color.rgb = medium + max(color.rgb - medium, 0.0f) * occlusion;
 
 	return color;
 }
