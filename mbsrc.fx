@@ -576,6 +576,26 @@ float4 vWse2WaterAbsorb = {0.0f, 0.0f, 0.0f, 0.0f};
 	// before - its highlight came from the sun alone - so an engine that does not set it
 	// leaves the arsenal exactly as it was.
 	float fWeaponLampSpecular = 0.0f;
+	// How much of a lamp reaches the anisotropic streak on hair. That streak is what tells
+	// hair from felt, and until now only the sun could make one: calculate_hair_specular was
+	// called with the sun direction and nothing else, so in a hall - where vSunColor is
+	// black - a head is lit correctly by the torches and carries no shine at all.
+	//
+	// Zero is what this did before the setting existed, so an engine that does not set it
+	// leaves every head as it was.
+	float fWse2HairLampSpecular = 0.0f;
+	// The lamp's streak on its own, everything else black. Needed for the reason the water
+	// glint needed one: the term is narrow, it sits on a head that is a few hundred pixels
+	// at best, and two screenshots of a torchlit hall cannot say whether what moved was this
+	// or the flicker of the lamp itself.
+	bool bWse2HairLampSpecularDebug = false;
+	// How much of a lamp reaches the highlight on skin. The face highlight is worked out
+	// from vSunColor and the sun's shadow term alone, so a face beside a torch has the
+	// diffuse light of the torch - that part has always been per pixel here - and no
+	// highlight whatever. Indoors vSunColor is black, which makes the whole term zero.
+	//
+	// Zero is what this did before the setting existed.
+	float fWse2FaceLampSpecular = 0.0f;
 	// How far through a change of probe the engine is, counted backwards: one at the moment
 	// the cube is exchanged and nothing once the crossing is done.
 	//
@@ -1201,7 +1221,19 @@ float3 ShiftTangent(float3 T, float3 N, float shiftAmount)
     return normalize(T + shiftAmount * N);
 }
 
-float3 calculate_hair_specular(float3 normal, float3 tangent, float3 lightVec, float3 viewVec, float2 tc)
+// The light is an argument rather than vSunColor read from inside, and that is the whole
+// of what this function needed: everything else in it describes the HAIR - where the
+// strands lie, how coarse they are, how the tangent shifts - and none of it cares which
+// light is asking.
+//
+// The body below is retail's, line for line, and it is kept that way on purpose. The first
+// version of this change also hoisted the noise sample so that a second light could share
+// the two texture reads, and that alone made fxc schedule the whole function differently
+// and moved both shader model 2 builds. Passing the colour in costs nothing - measured the
+// same way. So a lamp reads the two textures a second time, which is two more fetches of
+// texels this pixel has already touched, and both builds stay byte for byte the ones
+// published before.
+float3 calculate_hair_specular(float3 normal, float3 tangent, float3 lightVec, float3 viewVec, float2 tc, float3 lightColor)
 {
 	// shift tangents
 	float shiftTex = tex2D(Diffuse2Sampler, tc).a;
@@ -1210,8 +1242,8 @@ float3 calculate_hair_specular(float3 normal, float3 tangent, float3 lightVec, f
 	float3 T2 = ShiftTangent(tangent, normal, specularShift.y + shiftTex);
 
 	float3 H = normalize(lightVec + viewVec);
-	float3 specular = vSunColor * specularColor0 * HairSingleSpecularTerm(T1, H, specularExp.x);
-	float3 specular2 = vSunColor * specularColor1 * HairSingleSpecularTerm(T2, H, specularExp.y);
+	float3 specular = lightColor * specularColor0 * HairSingleSpecularTerm(T1, H, specularExp.x);
+	float3 specular2 = lightColor * specularColor1 * HairSingleSpecularTerm(T2, H, specularExp.y);
 	float specularMask = tex2D(Diffuse2Sampler, tc * 10.0f).a;	// modulate secondary specular term with noise
 	specular2 *= specularMask;
 	float specularAttenuation = saturate(1.75 * dot(normal, lightVec) + 0.25);
@@ -5258,7 +5290,7 @@ PS_OUTPUT ps_main_standart ( VS_OUTPUT_STANDART In, uniform const int PcfMode,
 			GIVE_ERROR_HERE;
 		}
 		float3 direction = float3(0,1,0);
-		aniso_specular  = calculate_hair_specular(normal, direction, ((use_bumpmap) ?  In.SunLightDir.xyz : -vSunDir), In.ViewDir, In.Tex0.xy);
+		aniso_specular  = calculate_hair_specular(normal, direction, ((use_bumpmap) ?  In.SunLightDir.xyz : -vSunDir), In.ViewDir, In.Tex0.xy, vSunColor.rgb);
 	}
 		
 	if( use_bumpmap) 
@@ -5603,7 +5635,7 @@ PS_OUTPUT ps_main_standart_old_good( VS_OUTPUT_STANDART In, uniform const int Pc
 	
 	if(use_aniso) {
 		float3 tangent_ = float3(0,1,0);
-		fSpecular.rgb += calculate_hair_specular(normal, tangent_, In.SunLightDir.xyz, In.ViewDir, In.Tex0.xy);
+		fSpecular.rgb += calculate_hair_specular(normal, tangent_, In.SunLightDir.xyz, In.ViewDir, In.Tex0.xy, vSunColor.rgb);
 	}
 	else {
 		fSpecular.rgb *= spec_coef;
@@ -6026,6 +6058,20 @@ struct VS_OUTPUT_HAIR
 	float4 ShadowTexCoord		: TEXCOORD6;
 	float2 ShadowTexelPos		: TEXCOORD7;
 	float  Fog				    : FOG;
+#if defined (SHADER_MODEL_3)
+	// Where the strongest lamp is from this vertex, in world space and as a VECTOR rather
+	// than a direction: the pixel shader wants the distance as well, and a distance
+	// recomputed from the interpolated vector keeps the bright spot of a torch half a metre
+	// from a head inside the triangle it belongs to instead of sliding it to a corner. The
+	// interior bump path works the same way and for the same reason.
+	//
+	// A register of its own rather than three spare .w, and it is worth saying which: this
+	// takes the structure to ten input registers of ten under shader model 3, so the NEXT
+	// thing that wants room here packs into the .w of viewVec, normal and tangent, all three
+	// of which are still free. Shader model 2 is untouched - the field is not declared there
+	// and the vertex shader writes nothing into it.
+	float3 PointLightVec		: TEXCOORD5;
+#endif
 };
 
 VS_OUTPUT_HAIR vs_hair_aniso (uniform const int PcfMode, VS_INPUT_HAIR In)
@@ -6135,7 +6181,20 @@ VS_OUTPUT_HAIR vs_hair_aniso (uniform const int PcfMode, VS_INPUT_HAIR In)
 		Out.ShadowTexelPos = Out.ShadowTexCoord * fShadowMapSize;
 		//shadow mapping variables end
 	}
-	
+
+#if defined (SHADER_MODEL_3)
+	// Slot zero, which is the brightest lamp the engine found for this mesh: it sorts them by
+	// strength and writes the chosen few into iLightIndices. ONE lamp and not the sum of
+	// them, because a streak is a narrow thing made by a single light - four of them summed
+	// would not give four streaks but a smear with no direction in it, which is what the
+	// vertex lit specular already does and why it cannot serve here.
+	//
+	// When the engine sent no lamps the vector is zero and the pixel shader drops the term.
+	Out.PointLightVec = (iLightPointCount > 0)
+		? vLightPosDir[iLightIndices[0]] - vWorldPos.xyz
+		: float3(0.0f, 0.0f, 0.0f);
+#endif
+
 	//apply fog
 	float d = length(P);
 
@@ -6174,23 +6233,68 @@ PS_OUTPUT ps_hair_aniso(VS_OUTPUT_HAIR In, uniform const int PcfMode)
 		 sun_amount = GetSunAmount(PcfMode, In.ShadowTexCoord, In.ShadowTexelPos);
 	}
 	
-	float3 specular = calculate_hair_specular(In.normal, In.tangent, lightDir, In.viewVec, In.Tex0);
-	
+	float3 specular = calculate_hair_specular(In.normal, In.tangent, lightDir, In.viewVec, In.Tex0, vSunColor.rgb);
+
 	float4 total_light = vAmbientColor;
 	total_light.rgb += (((diffuse + specular) * sun_amount));
-	
+
 	//float4 total_light = vAmbientColor;
 	//total_light.rgb += diffuse+ * sun_amount;
 	total_light.rgb += In.VertexLighting.rgb;
-	
+
+#if defined (SHADER_MODEL_3)
+	// The same streak, made by a torch. What the lamps give the hair in LIGHT has been here
+	// all along - both hair vertex shaders call calculate_point_lights_diffuse and it arrives
+	// in VertexLighting - so a head in a hall has always had the right brightness and the
+	// wrong material: lit like hair, shining like felt. This adds the shine and nothing else.
+	//
+	// NOT multiplied by sun_amount, and that is a mistake this family has already made once.
+	// The weapon highlight was dark beside a torch because the whole specular was multiplied
+	// by the SUN's shadow term, so a lamp was being put out by the absence of the very thing
+	// it stands in for. A roof over the head has nothing to say about a torch under it.
+	//
+	// Inside total_light, so the hair's own colour modulates this exactly as it modulates the
+	// sun's streak. Physically a highlight is light reflected off the surface of a strand and
+	// should carry none of the strand's colour - but the sun term here has been tinted by it
+	// since retail, and a lamp streak behaving differently from a sun streak on one head
+	// would read as a fault long before the physics would.
+	float3 lampSpecular = 0.0f;
+
+	if (fWse2HairLampSpecular > 0.0f && iLightPointCount > 0)
+	{
+		const int lamp = iLightIndices[0];
+
+		// Guarded rather than trusted: a lamp can sit exactly on a vertex, and one over zero
+		// would take the whole head with it.
+		float LD = max(dot(In.PointLightVec, In.PointLightVec), 0.0001f);
+		float3 L = In.PointLightVec * rsqrt(LD);
+		float atten = point_light_window(LD, vLightRangeSqInv[lamp]) / LD;
+
+		lampSpecular = calculate_hair_specular(In.normal, In.tangent, L, In.viewVec,
+			In.Tex0, vLightDiffuse[lamp].rgb * (atten * fWse2HairLampSpecular));
+
+		total_light.rgb += lampSpecular;
+	}
+#endif
+
 	Output.RGBColor.rgb = total_light * final_col.rgb;
 	OUTPUT_GAMMA(Output.RGBColor.rgb);
 	
 	Output.RGBColor.a = tex1_col.a * vMaterialColor.a;
 	
-	Output.RGBColor = saturate(Output.RGBColor);	//do not bloom!	
-	
+	Output.RGBColor = saturate(Output.RGBColor);	//do not bloom!
+
 	APPLY_FOG(Output.RGBColor.rgb, In.Fog);
+
+#if defined (SHADER_MODEL_3)
+	// Here and not where the term is added, because there it would be multiplied by the
+	// hair's own colour - and a view whose job is to answer "is the term there at all"
+	// must not be able to go black because the hair is. The alpha is left alone so the
+	// cut out keeps the shape of the head.
+	if (bWse2HairLampSpecularDebug)
+		Output.RGBColor.rgb = lampSpecular;
+#endif
+
 	return Output;
 }
 
@@ -6575,10 +6679,57 @@ PS_OUTPUT ps_main_standart_face_mod( VS_OUTPUT_STANDART In, uniform const int Pc
 		}
 		
 		float3 vHalf = normalize( In.ViewDir + In.SunLightDir.xyz );
-		fSpecular = specColor * pow( saturate(dot(vHalf, normal)), fMaterialPower) * sun_amount; 
-		
+		fSpecular = specColor * pow( saturate(dot(vHalf, normal)), fMaterialPower) * sun_amount;
+
 		float fresnel = saturate(1.0f - dot(In.ViewDir, normal));
 		Output.RGBColor += fresnel * fSpecular;
+
+#if defined (SHADER_MODEL_3)
+		// The same highlight, lit by the strongest lamp instead. Everything that describes
+		// the SKIN is left exactly as the artists tuned it - the same Blinn lobe, the same
+		// vSpecularColor, the same fMaterialPower, the same fresnel - and all that changes
+		// is that a second light is allowed to raise it. That is the line this feature does
+		// not cross: a lamp was always missing, the kernel was never wrong.
+		//
+		// Nothing new is carried for it. In.PointLightDir is already here, already the
+		// strongest lamp the engine picked, already normalised, and already in the tangent
+		// space that ViewDir and the normal map live in - the diffuse term twenty lines up
+		// uses it for exactly that. So this is a half vector, a power and a multiply.
+		//
+		// NOT multiplied by sun_amount: a roof over the head says nothing about a torch
+		// under it. The attenuation is the one the vertex shader worked out, saturate(1/dd),
+		// which the retail comment there explains as keeping a lamp within a metre from
+		// blooming - the diffuse takes nine tenths of it and the difference is not worth a
+		// second constant when a setting already scales this.
+		//
+		// A COLOUR, where the sun's term above is a scalar, and that difference is the one
+		// thing here that is not retail's. fSpecular above is declared float and assigned a
+		// float4, so the sun's highlight has always been the RED channel of specular colour
+		// times light colour, broadcast to grey. Under a sun that is nearly white, throwing
+		// the other two channels away costs nothing.
+		//
+		// A torch is not nearly white, and the first version of this copied the truncation
+		// anyway, on the argument that matching retail was the point. The frames said
+		// otherwise: a grey quantity added to warm skin and then taken through the output
+		// gamma comes back blue, because that curve lifts a dark channel more than a bright
+		// one - measured at 1 : 2.6 : 6.0 red to blue, a cold sheen on a face lit by fire,
+		// from a term that is grey in the shader. Taking the red channel of an orange lamp
+		// and painting it neutral is the worst of the three choices available.
+		//
+		// So the lamp's own colour goes through. Nothing about the SKIN changes by it - the
+		// lobe, the exponent and the fresnel are all still the ones the artists set; what
+		// stops being thrown away is which colour the light is.
+		if (fWse2FaceLampSpecular > 0.0f && iLightPointCount > 0)
+		{
+			const int lamp = iLightIndices[0];
+			float3 vHalfLamp = normalize( In.ViewDir + In.PointLightDir.xyz );
+			float3 lampSpecular = (vSpecularColor * vLightDiffuse[lamp]).rgb
+				* pow( saturate(dot(vHalfLamp, normal)), fMaterialPower)
+				* (In.PointLightDir.a * fWse2FaceLampSpecular);
+
+			Output.RGBColor.rgb += fresnel * lampSpecular;
+		}
+#endif
 	}
 	
 	//Output.RGBColor = saturate(Output.RGBColor);
