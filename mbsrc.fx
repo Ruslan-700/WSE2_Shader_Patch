@@ -174,7 +174,7 @@
 // this applying to exactly the draws the fixed function stage applied to - including
 // the passes where fog was off and this has to do nothing.
 #if defined (SHADER_MODEL_3)
-	#define APPLY_FOG(col_rgb, fog)	(col_rgb) = lerp(vFogColor.rgb, (col_rgb), saturate(lerp(1.0f, (fog), vFogColor.a)))
+	#define APPLY_FOG(col_rgb, fog)	(col_rgb) = lerp(vFogColor.rgb, (col_rgb), apply_fog_tint(saturate(lerp(1.0f, (fog), vFogColor.a))))
 #else
 	#define APPLY_FOG(col_rgb, fog)
 #endif
@@ -369,6 +369,19 @@ float4 vWse2WaterAbsorb = {0.0f, 0.0f, 0.0f, 0.0f};
 	// a: D3DRS_FOGENABLE. Zero by default so that an engine which never sets it draws
 	// without fog rather than through an undefined colour.
 	float4 vFogColor = {0.0f, 0.0f, 0.0f, 0.0f};
+	// What the medium in the way does to each colour separately, as a power the one fog
+	// factor is raised to: rgb are the three powers, w says whether to use them at all.
+	//
+	// The factor is exp2(-distance * density), so a power per colour is exactly a density
+	// per colour. The engine works the three out from the absorption spectrum of the water
+	// and the visibility the scene gave that water, and sends them only while the camera is
+	// under the surface. Air is the other way about - it scatters the three much alike,
+	// which is what one flat factor already says - so above the surface this stays off.
+	//
+	// Zero in w is what an engine that never heard of this sends, and then the factor goes
+	// through untouched rather than through pow(x, 1): the identity in arithmetic, but not
+	// in the last bit of a log and an exp.
+	float4 vWse2FogTint = {1.0f, 1.0f, 1.0f, 0.0f};
 #endif
 
 	float3 vSkyLightDir;
@@ -1146,6 +1159,29 @@ float get_fog_amount_new(float d, float wz)
 	// a second exp2.
 	return get_fog_amount(d * thicker);
 }
+
+#if defined (SHADER_MODEL_3)
+// The one fog factor made three. See vWse2FogTint for what the powers are.
+//
+// Water takes the red out of a view within a couple of metres and the blue hardly at all,
+// so what a diver sees is not grey haze thickening with distance but a view losing its
+// colours in order, the far wall of a river bottom going green and then blue before it
+// goes. The half of this seen from ABOVE the surface has been solving the same spectrum
+// since the water shader began reading the thickness out of the depth pass; this is the
+// same statement made about the medium the camera itself stands in, so that the two sides
+// of one surface stop being described by two different models.
+//
+// The gate is written as a blend and not as a branch on purpose. fxc flattens a small
+// branch body whenever it feels like it, and a flattened one would hand every draw above
+// the water pow(x, 1) - the identity in arithmetic, and not in the last bit of a log and
+// an exponential. Blended against zero the factor comes back bit for bit, whatever the
+// compiler decides to do with the body, and bit for bit is what the whole world map and
+// every dry scene are owed.
+float3 apply_fog_tint(float factor)
+{
+	return lerp(factor, pow(factor, vWse2FogTint.rgb), vWse2FogTint.w);
+}
+#endif
 
 ////////////////////////////////////////
 static const float2 specularShift = float2(0.138 - 0.5, 0.254 - 0.5);
