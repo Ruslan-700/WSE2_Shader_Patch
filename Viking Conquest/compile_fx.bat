@@ -13,5 +13,6 @@ rem The compiler lives in the repository root, one level up.
 pushd "%~dp0"
 "%~dp0..\fxc.exe" /D PS_2_X=ps_2_a /T fx_2_0 /Fo mb_wse2_2a.fxo mbsrc.fx
 "%~dp0..\fxc.exe" /D PS_2_X=ps_2_b /T fx_2_0 /Fo mb_wse2_2b.fxo mbsrc.fx
+"%~dp0..\fxc.exe" /D SHADER_MODEL_3 /T fx_2_0 /Fo mb_wse2_3_0.fxo mbsrc.fx
 popd
 pause

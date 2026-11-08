@@ -1,5 +1,9 @@
 @echo off
 rem Napoleonic Wars ships its own effect and builds it with partial precision and /O3.
+rem The shader model 3 build keeps those same flags on purpose: the source is written around
+rem half precision, and dropping it would change the module picture rather than port it.
+rem Anything added here that computes in WORLD coordinates in the pixel shader is the first
+rem thing to suspect if it ever looks coarser than the same feature does in Native.
 rem Keep these flags: the module source is written around half precision.
 rem
 rem mb_wse2_2a/2b.fxo is the name WSE2 looks for, and it is preferred over the module's
@@ -10,5 +14,6 @@ rem The compiler lives in the repository root, one level up.
 pushd "%~dp0"
 "%~dp0..\fxc.exe" /D PS_2_X=ps_2_a /Gpp /O3 /T fx_2_0 /Fo mb_wse2_2a.fxo mbsrc.fx
 "%~dp0..\fxc.exe" /D PS_2_X=ps_2_b /Gpp /O3 /T fx_2_0 /Fo mb_wse2_2b.fxo mbsrc.fx
+"%~dp0..\fxc.exe" /D SHADER_MODEL_3 /Gpp /O3 /T fx_2_0 /Fo mb_wse2_3_0.fxo mbsrc.fx
 popd
 pause
