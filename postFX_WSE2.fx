@@ -459,7 +459,25 @@ float4 ps_main_postFX_ssao_apply(float2 texCoord: TEXCOORD0) : COLOR
 
 	float3 medium = g_SSAO_FogColor.rgb * (1.0f - exp2(-length(P) * g_SSAO_Settings.z));
 
-	color.rgb = medium + max(color.rgb - medium, 0.0f) * occlusion;
+	// And the medium may not be brighter than the pixel it is supposed to be part of.
+	//
+	// The depth read above belongs to whatever the depth pass drew, and that is not always
+	// what the frame drew: a surface held out of the depth pass leaves the depth of the
+	// BACKGROUND behind it standing in this pixel. Foliage is exactly that - it enters the
+	// depth pass only where the effect declares the cutout threshold, so a module shipping
+	// its own effect has none of it in there. The share then comes out for a distance much
+	// greater than the leaf's own, the subtraction below clamps to zero, and the line
+	// collapses to color = medium: the leaf is painted over with fog and simply vanishes.
+	// Thick fog over a module with its own effect is where it shows, and it took a day to
+	// find because every part of it is correct on its own.
+	//
+	// Capping the share at the pixel makes the failure harmless instead: where the depth
+	// does not belong here the share becomes the pixel, the surface part becomes zero, and
+	// the occlusion is simply not applied. Doing nothing is the right answer when the only
+	// thing that could say what to do is known to be wrong.
+	medium = min(medium, color.rgb);
+
+	color.rgb = medium + (color.rgb - medium) * occlusion;
 
 	return color;
 }
