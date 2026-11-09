@@ -47,7 +47,13 @@
 ////////////////////////////////////////////////////////////////////////////////
 //definitions: 
 #define NUM_LIGHTS					10
-#define NUM_SIMUL_LIGHTS			4
+// How many point lights may light one mesh. It is not a second pool: NUM_LIGHTS above is
+// the pool, every point light of the render context, and this says how many of them one
+// mesh is allowed to pick. Raising it to the pool size costs constant registers and no
+// work, because the loops that read iLightIndices run iLightPointCount times, which is how
+// many lamps are really in range. The engine still decides the number, clamped to whatever
+// this array turns out to declare, so an effect left at four keeps behaving like one.
+#define NUM_SIMUL_LIGHTS			NUM_LIGHTS
 #define NUM_WORLD_MATRICES			32
 
 #define PCF_NONE					0
@@ -245,6 +251,19 @@ float4 vFogColor = {0.0f, 0.0f, 0.0f, 0.0f};
 float2 vWse2FoliageClip = {0.05f, 0.1f};
 
 float fFogDensity = 0.05f;
+// Height fog. x: the height the air starts thickening below, in world units. y: one over
+// the distance it takes to thicken, so the shader multiplies rather than divides. z: how
+// much thicker it gets at the bottom. w: zero when the scene wants none, and zero for a
+// caller that must not have it at all - the world map, whose heights are single digit map
+// units and would be swamped by any threshold meant for a scene in metres. The engine
+// decides that one, so no shader here has to know which caller it is serving.
+//
+// Not behind the shader model 3 gate, and deliberately: this one is reached through a
+// script operation, and a module calling an operation on a model 2 machine would get
+// nothing at all with nothing to say why.
+//
+// All zeroes means off, which is what an engine that does not know this parameter sends.
+float4 vHeightFog = {0.0f, 0.0f, 0.0f, 0.0f};
     
     float reflection_factor;
   };
@@ -261,6 +280,26 @@ float fFogDensity = 0.05f;
     
     float fShadowMapSize = 4096;  
     float fShadowMapNextPixel = 1.0f / 4096;
+#if defined (SHADER_MODEL_3)
+    // Spreads the shadow lookup over a wider patch of the shadow map than the single texel
+    // the stamp in GetSunAmount covers, which is what turns a shadow edge from a staircase
+    // into a gradient. A bool rather than a width, because only a bool becomes a boolean
+    // constant register: fxc gives `if b0` a real branch and flattens a comparison against
+    // an int into both paths plus a select, taps and all. The default is load-bearing - an
+    // engine that knows nothing of this parameter leaves it false and the shader behaves
+    // exactly as it always did.
+    bool bSoftShadows = false;
+    // How far that patch reaches, in texels, per axis. The engine works it out from the size
+    // of the shadow map box in metres and the resolution the player picked, so the blur is a
+    // width on the ground instead of a width in the map: a generated battle map covers up to
+    // 1023 m in the same texels a handmade scene spends on 200. Per axis, because the box is
+    // fitted to the scene and is rarely square.
+    //
+    // Two is what the shader did before anyone sent anything, so an engine that does not know
+    // this parameter leaves the old kernel exactly as it was.
+    float2 vShadowMapSoftTexels = float2(2.0f, 2.0f);
+#endif
+
     
     float4 output_gamma = float4(2.2f, 2.2f, 2.2f, 2.2f);			//STR: float4 yapyldy
     float4 output_gamma_inv = float4(1.0f / 2.2f, 1.0f / 2.2f, 1.0f / 2.2f, 1.0f / 2.2f);
@@ -286,10 +325,19 @@ float fFogDensity = 0.05f;
   cbuffer UnusedConstants
   {
     int iLightPointCount;
-    int	iLightIndices[NUM_SIMUL_LIGHTS] = { 0, 1, 2, 3 };
+    int	iLightIndices[NUM_SIMUL_LIGHTS] = { 0, 1, 2, 3, 4, 5, 6, 7, 8, 9 };
     
     float3 vLightPosDir[NUM_LIGHTS];
     float4 vLightDiffuse[NUM_LIGHTS];
+    // One over the square of each lamp's range, which is what point_light_window needs and
+    // saves a divide per lamp per vertex. An array of its own rather than a fourth component
+    // of vLightPosDir, which would have cost nothing in registers, because a float3 array
+    // already occupies whole ones and wastes the w. But widening that parameter would mean
+    // an engine predating this one writes three floats per element into a four float
+    // parameter and scrambles every lamp position - a worse failure than ten registers. Zero
+    // is the default and means the engine never said, so the window is off and the lamp
+    // behaves exactly as it always did.
+    float vLightRangeSqInv[NUM_LIGHTS] = { 0, 0, 0, 0, 0, 0, 0, 0, 0, 0 };
     float4 vPointLightColor;	//agerage color of lights
     
     float4x4 matView;
@@ -410,12 +458,75 @@ half GetSunAmount(uniform const int PcfMode, half3 ShadowTexCoord, half2 ShadowT
 	half sun_amount;
 	if (PcfMode == PCF_NVIDIA)
 	{
+#if defined (SHADER_MODEL_3)
+		if (bSoftShadows)
+		{
+			// A tap here is already a hardware 2x2 comparison, so nine of them spaced two
+			// texels apart tile a 6x6 footprint with neither gaps nor overlap: three times
+			// the width of the single tap below, for nine times its fetches. Two texels is
+			// also the widest spacing that tiles - beyond it the taps leave gaps - so the
+			// engine only ever asks for less, which overlaps them and narrows the footprint
+			// smoothly down to a single tap.
+			//
+			// Weighted as a triangle, and that weighting is the whole of the shimmer that was
+			// reported at the edge of a shadow in Native: tiling the taps settles coverage,
+			// which is what the spacing was chosen for, but averaging them is a box filter -
+			// continuous in value and not in slope, so a pixel crossing the box's edge makes
+			// the penumbra step. Nine multiplies, no new fetches, same footprint.
+			const float3 pcfWeights = float3(1.0f, 2.0f, 1.0f);
+
+			sun_amount = 0.0h;
+
+			[unroll] for (int y = -1; y <= 1; ++y)
+			{
+				[unroll] for (int x = -1; x <= 1; ++x)
+					sun_amount += tex2Dproj(ShadowmapTextureSampler, half4(ShadowTexCoord, 1.0h) + float4(float2(x, y) * vShadowMapSoftTexels * fShadowMapNextPixel, 0.0f, 0.0f)).r
+						* (pcfWeights[x + 1] * pcfWeights[y + 1]);
+			}
+
+			sun_amount *= 1.0h / 16.0h;
+		}
+		else
+#endif
 		//sun_amount = tex2D(ShadowmapTextureSampler, ShadowTexCoord).r;
 		sun_amount = tex2Dproj(ShadowmapTextureSampler, half4(ShadowTexCoord, 1.0h)).r;
 	}
 	else
 	{
 		half2 lerps = frac(ShadowTexelPos);
+#if defined (SHADER_MODEL_3)
+		if (bSoftShadows)
+		{
+			// The same thing where the comparison is done by hand: a triangle filter whose
+			// reach the engine gives in texels, taken on the very texel grid the stamp below
+			// lands on. The four taps cover a reach of two, and at a reach of one the outer two
+			// weights are zero and the inner two are the bilinear stamp itself, so the whole
+			// range from soft to plain is one continuous dial.
+			//
+			// Normalised by the weights that were actually used rather than by a constant. That
+			// is what lets the reach be a fraction of a texel: at anything but a whole number
+			// the total varies with the sub-texel position, and a constant divisor would make a
+			// surface pulse as the camera slid across it.
+			float4 taps = float4(-1.0f, 0.0f, 1.0f, 2.0f);
+			float4 wx = max(0.0f, vShadowMapSoftTexels.x - abs(taps - lerps.x));
+			float4 wy = max(0.0f, vShadowMapSoftTexels.y - abs(taps - lerps.y));
+
+			sun_amount = 0.0h;
+
+			[unroll] for (int y = 0; y < 4; ++y)
+			{
+				[unroll] for (int x = 0; x < 4; ++x)
+				{
+					float2 tex = ShadowTexCoord.xy + float2(x - 1, y - 1) * fShadowMapNextPixel;
+					sun_amount += ((tex2D(ShadowmapTextureSampler, tex).r < ShadowTexCoord.z)? 0.0h: 1.0h) * wx[x] * wy[y];
+				}
+			}
+
+			sun_amount /= dot(wx, 1.0f) * dot(wy, 1.0f);
+		}
+		else
+		{
+#endif
 		//read in bilerp stamp, doing the shadow checks
 		half sourcevals[4];
 		sourcevals[0] = (tex2D(ShadowmapTextureSampler, ShadowTexCoord.xy).r < ShadowTexCoord.z)? 0.0h: 1.0h;
@@ -425,6 +536,9 @@ half GetSunAmount(uniform const int PcfMode, half3 ShadowTexCoord, half2 ShadowT
 
 		// lerp between the shadow values to calculate our light amount
 		sun_amount = lerp(lerp(sourcevals[0], sourcevals[1], lerps.x), lerp(sourcevals[2], sourcevals[3], lerps.x), lerps.y);
+#if defined (SHADER_MODEL_3)
+		}
+#endif
 	}
 	return sun_amount;
 }
@@ -445,11 +559,22 @@ float get_fog_amount(float d)
 
 float get_fog_amount_new(float d, float wz)
 {
-	return get_fog_amount(d);	//TODO...
+	// Air is thicker lower down, so mist pools in the hollows while the hilltops stand clear.
+	// Below the base the exponent is clamped at zero, so the thickening stops growing rather
+	// than running away underground.
+	float below = exp2(-max(wz - vHeightFog.x, 0.0f) * vHeightFog.y);
 
-	//return 1.0f / exp2( 1 - saturate(wz * debug_vector_x * 0.1 ));
-	//return 1.0f / exp2( max(d * fFogDensity, 1 - saturate(wz * debug_vector_x * 0.1 )) );
-	//return (1.0f / exp2(d * fFogDensity)) * saturate(wz * 0.01) * debug_vector_x * 10;
+	// THE MULTIPLIER CAN NEVER GO BELOW ONE, and that is the whole compatibility argument -
+	// a property of the expression rather than a setting that could be tuned wrong. A module
+	// that asks for thick fog to limit visibility gets air at least as thick everywhere as it
+	// asked for, and thicker only down in the hollows; nothing anywhere becomes clearer than
+	// it was. Do not "simplify" this into a lerp that can dip under one.
+	float thicker = 1.0f + vHeightFog.z * vHeightFog.w * below;
+
+	// Folded into the distance because the fog is exp2(-d * density): scaling d by the
+	// multiplier is exactly scaling the density by it, and costs one instruction instead of
+	// a second exp2.
+	return get_fog_amount(d * thicker);
 }
 
 ////////////////////////////////////////
@@ -501,6 +626,18 @@ half face_NdotL(half3 n, half3 l)
 	return saturate(max(0.2h * (wNdotL + 0.9h),wNdotL));
 }
 
+// Scales 1/d^2 down to nothing by the time the lamp's range is reached. The shape is
+// 1 - (d/r)^4, squared: it sits near one through the first half of the radius and only
+// bends in the outer part, so a lamp looks the same close up and merely stops having the
+// tail that used to be cut off mid-air. Zero range means the engine never told us, and the
+// window is then off, which is what an effect loaded by an older engine wants.
+float point_light_window(float LD, float rangeSqInv)
+{
+	float t = saturate(LD * rangeSqInv);
+	t = 1.0f - t * t;
+	return t * t;
+}
+
 half4 calculate_point_lights_diffuse(const float3 vWorldPos, const half3 vWorldN, const bool face_like_NdotL) 
 {
 	half4 total = 0;
@@ -513,7 +650,7 @@ half4 calculate_point_lights_diffuse(const float3 vWorldPos, const half3 vWorldN
     //half3 L = normalize(point_to_light);
     half wNdotL = dot(vWorldN, point_to_light);
     
-    half fAtten = VERTEX_LIGHTING_SCALER / LD;
+    half fAtten = VERTEX_LIGHTING_SCALER / LD * point_light_window(LD, vLightRangeSqInv[i]);
     //compute diffuse color
     if(face_like_NdotL) 
     {
@@ -541,7 +678,7 @@ half3 calculate_point_lights_diffuse_ex_1(const float3 vWorldPos, const half3 vW
       //half3 L = normalize(point_to_light);
       half wNdotL = dot(vWorldN, point_to_light);
 
-      half fAtten = VERTEX_LIGHTING_SCALER / LD;
+      half fAtten = VERTEX_LIGHTING_SCALER / LD * point_light_window(LD, vLightRangeSqInv[i]);
       //compute diffuse color
       if(face_like_NdotL) 
       {
@@ -1066,7 +1203,7 @@ VS_OUTPUT_FONT vs_font(float4 vPosition : POSITION, float4 vColor : COLOR, float
 	//float d = length(P);
 	float3 vWorldPos = mul(matWorld,vPosition).xyz;
   float d = distance(vCameraPos.xyz, vWorldPos.xyz);
-	Out.Fog = get_fog_amount(d);//, vWorldPos.z);
+	Out.Fog = get_fog_amount_new(d, vWorldPos.z);
 
 	CLAMP_COLOR_OUTPUT(Out.Color);
 	return Out;
@@ -1086,7 +1223,7 @@ VS_OUTPUT_FONT vs_font_with_skin(float4 vPosition : POSITION, float4 vColor : CO
 	//apply fog
 	float3 vWorldPos = mul(matWorld,vObjectPos).xyz;
 	float d = distance(vCameraPos.xyz, vWorldPos.xyz);
-	Out.Fog = get_fog_amount(d);
+	Out.Fog = get_fog_amount_new(d, vWorldPos.z);
 
 	CLAMP_COLOR_OUTPUT(Out.Color);
 	return Out;
@@ -1112,7 +1249,7 @@ VS_OUTPUT_NOTEXTURE vs_main_notexture(float4 vPosition : POSITION, float4 vColor
 	//float4 vWorldPos = (float4)mul(matWorld,vPosition);
   float3 vWorldPos = mul(matWorld,vPosition).xyz;
   float d = distance(vCameraPos.xyz, vWorldPos.xyz);
-	Out.Fog = get_fog_amount(d);//, vWorldPos.z);
+	Out.Fog = get_fog_amount_new(d, vWorldPos.z);
 
 	CLAMP_COLOR_OUTPUT(Out.Color);
 	return Out;
@@ -1191,7 +1328,7 @@ VS_OUTPUT_FONT_X vs_main_no_shadow(float4 vPosition : POSITION, float3 vNormal :
 	//float d = length(P);
   float3 vWorldPos = mul(matWorld,vPosition).xyz;
   float d = distance(vCameraPos.xyz, vWorldPos.xyz);
-	Out.Fog = get_fog_amount(d);//, vWorldPos.z);
+	Out.Fog = get_fog_amount_new(d, vWorldPos.z);
 
 	CLAMP_COLOR_OUTPUT(Out.Color);
 	return Out;
@@ -1686,7 +1823,7 @@ VS_OUTPUT_CHARACTER_SHADOW vs_character_shadow (uniform const int PcfMode, float
 	//float3 P = mul(matWorldView, vPosition).xyz; //position in view space
 	//float d = length(P);
   float d = distance(vCameraPos.xyz, vWorldPos.xyz);
-	Out.Fog = get_fog_amount(d);//, vWorldPos.z);
+	Out.Fog = get_fog_amount_new(d, vWorldPos.z);
 
 	CLAMP_COLOR_OUTPUT(Out.Color);
 	return Out;
@@ -1802,7 +1939,7 @@ VS_OUTPUT_WATER vs_main_water(uniform const bool mud_factor, float4 vPosition : 
 	//apply fog
 	//float d = length(P);
   float d = distance(vCameraPos.xyz, vWorldPos.xyz);
-	Out.Fog = get_fog_amount(d);//, vWorldPos.z);
+	Out.Fog = get_fog_amount_new(d, vWorldPos.z);
 	
 	if(use_depth_effects) 
 	{
@@ -2090,9 +2227,12 @@ VS_OUTPUT_FONT vs_skybox(float4 vPosition : POSITION, float4 vColor : COLOR, flo
 	P.z *= 0.2f;
 	float d = length(P);
 	
-	Out.Fog = get_fog_amount(d);//, vWorldPos.z);
+	// Declared before the fog rather than after it, which is the only change this shader
+	// needed: the height the air thickens below is a world height, and the line that works
+	// one out already stood here - two lines too late.
+	float4 vWorldPos = mul(matWorld,vPosition);
+	Out.Fog = get_fog_amount_new(d, vWorldPos.z);
 	
-  float4 vWorldPos = mul(matWorld,vPosition);
 	Out.Color.a = (vWorldPos.z < -10.0f) ? 0.0h : 1.0h;
 	
 	CLAMP_COLOR_OUTPUT(Out.Color);
@@ -2197,7 +2337,7 @@ VS_OUTPUT vs_main(uniform const int PcfMode, uniform const bool UseSecondLight, 
 	// float3 P = mul(matWorldView, vPosition).xyz; //position in view space
 	// float d = length(P);
   float d = distance(vCameraPos.xyz, vWorldPos.xyz);
-	Out.Fog = get_fog_amount(d);//, vWorldPos.z);
+	Out.Fog = get_fog_amount_new(d, vWorldPos.z);
 	CLAMP_COLOR_OUTPUT(Out.Color);
 	return Out;
 }
@@ -2261,7 +2401,7 @@ VS_OUTPUT vs_main_Instanced(uniform const int PcfMode, uniform const bool UseSec
 /* 	float4 P = mul(matView, vWorldPos); //position in view space
 	float d = length(P.xyz); */
   float d = distance(vCameraPos.xyz, vWorldPos.xyz);
-	Out.Fog = get_fog_amount(d);//, vWorldPos.z);
+	Out.Fog = get_fog_amount_new(d, vWorldPos.z);
 	CLAMP_COLOR_OUTPUT(Out.Color);
 	return Out;
 }
@@ -2489,7 +2629,7 @@ VS_OUTPUT_BUMP vs_main_bump (uniform const int PcfMode, float4 vPosition : POSIT
 	//apply fog
 	//float d = length(P);
   float d = distance(vCameraPos.xyz, vWorldPos.xyz);
-	Out.Fog = get_fog_amount(d);//, vWorldPos.z);
+	Out.Fog = get_fog_amount_new(d, vWorldPos.z);
 
 	CLAMP_COLOR_OUTPUT(Out.VertexColor);
 	return Out;
@@ -2966,7 +3106,7 @@ VS_OUTPUT_ENVMAP_SPECULAR vs_envmap_specular(uniform const int PcfMode, float4 v
 /* 	float3 P = mul(matWorldView, vPosition).xyz; //position in view space
 	float d = length(P); */
   float d = distance(vCameraPos.xyz, vWorldPos.xyz);
-	Out.Fog = get_fog_amount(d);//, vWorldPos.z);
+	Out.Fog = get_fog_amount_new(d, vWorldPos.z);
 
 	CLAMP_COLOR_OUTPUT(Out.Color);
 	return Out;
@@ -3072,7 +3212,7 @@ VS_OUTPUT_ENVMAP_SPECULAR vs_envmap_specular_Instanced(uniform const int PcfMode
 /* 	float3 P = mul(matView, vWorldPos).xyz; //position in view space
 	float d = length(P); */
   float d = distance(vCameraPos.xyz, vWorldPos.xyz);
-	Out.Fog = get_fog_amount(d);//, vWorldPos.z);
+	Out.Fog = get_fog_amount_new(d, vWorldPos.z);
 
 	CLAMP_COLOR_OUTPUT(Out.Color);
 	return Out;
@@ -3246,7 +3386,7 @@ VS_OUTPUT_BUMP_DYNAMIC vs_main_bump_interior (float4 vPosition : POSITION, float
 /*    float3 P = mul(matWorldView, vPosition).xyz; //position in view space
    float d = length(P); */
   float d = distance(vCameraPos.xyz, vWorldPos.xyz);
-	Out.Fog = get_fog_amount(d);//, vWorldPos.z);
+	Out.Fog = get_fog_amount_new(d, vWorldPos.z);
    CLAMP_COLOR_OUTPUT(Out.VertexColor);
    return Out;
 }
@@ -3357,7 +3497,7 @@ VS_OUTPUT_BUMP_DYNAMIC_NEW vs_main_bump_interior_new (float4 vPosition : POSITIO
 /* 	float3 P = mul(matWorldView, vPosition).xyz; //position in view space
 	float d = length(P); */
   float d = distance(vCameraPos.xyz, vWorldPos.xyz);
-	Out.Fog = get_fog_amount(d);//, vWorldPos.z);
+	Out.Fog = get_fog_amount_new(d, vWorldPos.z);
 	CLAMP_COLOR_OUTPUT(Out.VertexColor);
 	return Out;
 }
@@ -3735,7 +3875,7 @@ VS_OUTPUT_STANDART vs_main_standart (uniform const int PcfMode, uniform const bo
 	float d = length(P); */
   
   float d = distance(vCameraPos.xyz, vWorldPos.xyz);
-  Out.Fog = get_fog_amount(d);//, vWorldPos.z);
+  Out.Fog = get_fog_amount_new(d, vWorldPos.z);
     
 	CLAMP_COLOR_OUTPUT(Out.VertexColor);
 #ifdef INCLUDE_VERTEX_LIGHTING
@@ -3999,7 +4139,7 @@ VS_OUTPUT_STANDART vs_main_standart_Instanced (uniform const int PcfMode, unifor
 /* 	float3 P = mul(matView, vWorldPos).xyz; //position in view space
 	float d = length(P); */
   float d = distance(vCameraPos.xyz, vWorldPos.xyz);
-	Out.Fog = get_fog_amount(d);//, vWorldPos.z);
+	Out.Fog = get_fog_amount_new(d, vWorldPos.z);
 	
 	CLAMP_COLOR_OUTPUT(Out.VertexColor);
 #ifdef INCLUDE_VERTEX_LIGHTING
@@ -4668,7 +4808,7 @@ VS_OUTPUT_SIMPLE_HAIR vs_hair (uniform const int PcfMode, float4 vPosition : POS
 	//apply fog
 	//float d = length(P);
   float d = distance(vCameraPos.xyz, vWorldPos.xyz);
-	Out.Fog = get_fog_amount(d);//, vWorldPos.z);
+	Out.Fog = get_fog_amount_new(d, vWorldPos.z);
 	CLAMP_COLOR_OUTPUT(Out.Color);
 	return Out;
 }
@@ -4818,7 +4958,7 @@ VS_OUTPUT_HAIR vs_hair_aniso (uniform const int PcfMode, VS_INPUT_HAIR In)
 	//apply fog
 //	float d = length(P);
   float d = distance(vCameraPos.xyz, vWorldPos.xyz);
-	Out.Fog = get_fog_amount(d);//, vWorldPos.z);
+	Out.Fog = get_fog_amount_new(d, vWorldPos.z);
 	CLAMP_COLOR_OUTPUT(Out.VertexColor);
 	return Out;
 }
@@ -4998,7 +5138,7 @@ VS_OUTPUT_SIMPLE_FACE vs_face (uniform const int PcfMode, float4 vPosition : POS
 	//apply fog
 	//float d = length(P);
   float d = distance(vCameraPos.xyz, vWorldPos.xyz);
-	Out.Fog = get_fog_amount(d);//, vWorldPos.z);
+	Out.Fog = get_fog_amount_new(d, vWorldPos.z);
 	CLAMP_COLOR_OUTPUT(Out.Color);
 	return Out;
 }
@@ -5189,7 +5329,7 @@ VS_OUTPUT_STANDART vs_main_standart_face_mod (uniform const int PcfMode,
 	//apply fog
 	//float d = length(P);
   float d = distance(vCameraPos.xyz, vWorldPos.xyz);
-	Out.Fog = get_fog_amount(d);//, vWorldPos.z);
+	Out.Fog = get_fog_amount_new(d, vWorldPos.z);
 
 	CLAMP_COLOR_OUTPUT(Out.VertexColor);
 #ifdef INCLUDE_VERTEX_LIGHTING
@@ -5517,7 +5657,7 @@ VS_OUTPUT vs_main_skin (float4 vPosition : POSITION, float3 vNormal : NORMAL, fl
 	//apply fog
 	//float d = length(P);
   float d = distance(vCameraPos.xyz, vWorldPos.xyz);
-	Out.Fog = get_fog_amount(d);//, vWorldPos.z);
+	Out.Fog = get_fog_amount_new(d, vWorldPos.z);
 
 	CLAMP_COLOR_OUTPUT(Out.Color);
 	return Out;
@@ -5667,7 +5807,7 @@ VS_OUTPUT_FLORA vs_plume(uniform const int PcfMode, float4 vPosition : POSITION,
 /* 	float3 P = mul(matWorldView, vPosition).xyz; //position in view space
 	float d = length(P); */
   float d = distance(vCameraPos.xyz, vWorldPos.xyz);
-	Out.Fog = get_fog_amount(d);//, vWorldPos.z);
+	Out.Fog = get_fog_amount_new(d, vWorldPos.z);
 
 	CLAMP_COLOR_OUTPUT(Out.Color);
 	return Out;
@@ -5688,7 +5828,7 @@ VS_OUTPUT_FLORA_NO_SHADOW vs_plume_no_shadow(float4 vPosition : POSITION, float4
 	float d = length(P); */
   float3 vWorldPos = mul(matWorld,vPosition).xyz;
   float d = distance(vCameraPos.xyz, vWorldPos.xyz);
-	Out.Fog = get_fog_amount(d);//, vWorldPos.z);
+	Out.Fog = get_fog_amount_new(d, vWorldPos.z);
 
 	CLAMP_COLOR_OUTPUT(Out.Color);
 	return Out;
@@ -5724,7 +5864,7 @@ VS_OUTPUT_FLORA vs_plume_skinned(uniform const int PcfMode, float4 vPosition : P
 	
 	//apply fog
   float d = distance(vCameraPos.xyz, vWorldPos.xyz);
-	Out.Fog = get_fog_amount(d);//, vWorldPos.z);
+	Out.Fog = get_fog_amount_new(d, vWorldPos.z);
 
 	CLAMP_COLOR_OUTPUT(Out.Color);
 	return Out;
@@ -5744,7 +5884,7 @@ VS_OUTPUT_FLORA_NO_SHADOW vs_plume_skinned_no_shadow(float4 vPosition : POSITION
 	//apply fog
   float3 vWorldPos = mul(matWorld,vObjectPos).xyz;
   float d = distance(vCameraPos.xyz, vWorldPos.xyz);
-	Out.Fog = get_fog_amount(d);//, vWorldPos.z);
+	Out.Fog = get_fog_amount_new(d, vWorldPos.z);
 
 	CLAMP_COLOR_OUTPUT(Out.Color);
 	return Out;
@@ -5794,7 +5934,7 @@ VS_OUTPUT_FLORA vs_plume_move(uniform const int PcfMode, float4 vPosition : POSI
 /* 	float3 P = mul(matWorldView, vPosition).xyz; //position in view space
 	float d = length(P); */
   float d = distance(vCameraPos.xyz, vWorldPos.xyz);
-	Out.Fog = get_fog_amount(d);//, vWorldPos.z);
+	Out.Fog = get_fog_amount_new(d, vWorldPos.z);
 
 	CLAMP_COLOR_OUTPUT(Out.Color);
 	return Out;
@@ -5818,7 +5958,7 @@ VS_OUTPUT_FLORA_NO_SHADOW vs_plume_move_no_shadow(float4 vPosition : POSITION, f
 //	float d = length(P);
   float3 vWorldPos = mul(matWorld,vPosition).xyz;
   float d = distance(vCameraPos.xyz, vWorldPos.xyz);
-	Out.Fog = get_fog_amount(d);//, vWorldPos.z);
+	Out.Fog = get_fog_amount_new(d, vWorldPos.z);
 
 	CLAMP_COLOR_OUTPUT(Out.Color);
 	return Out;
@@ -5864,7 +6004,7 @@ VS_OUTPUT_FLORA vs_flora_flowermove(uniform const int PcfMode, float4 vPosition 
 /* 	float3 P = mul(matWorldView, orgPos).xyz; //position in view space
 	float d = length(P); */
   float d = distance(vCameraPos.xyz, vWorldPos.xyz);
-	Out.Fog = get_fog_amount(d);
+	Out.Fog = get_fog_amount_new(d, vWorldPos.z);
 
 	CLAMP_COLOR_OUTPUT(Out.Color);
 	return Out;
@@ -5897,7 +6037,7 @@ VS_OUTPUT_FLORA_NO_SHADOW vs_flora_no_shadow_flowermove(float4 vPosition : POSIT
 	//float d = length(P);
   float3 vWorldPos = mul(matWorld,vPosition).xyz;
   float d = distance(vCameraPos.xyz, vWorldPos.xyz);
-	Out.Fog = get_fog_amount(d);
+	Out.Fog = get_fog_amount_new(d, vWorldPos.z);
 
 	CLAMP_COLOR_OUTPUT(Out.Color);
 	return Out;
@@ -5942,7 +6082,7 @@ VS_OUTPUT_FLORA vs_flora_sprucemove(uniform const int PcfMode, float4 vPosition 
 /* 	float3 P = mul(matWorldView, orgPos).xyz; //position in view space
 	float d = length(P); */
   float d = distance(vCameraPos.xyz, vWorldPos.xyz);
-	Out.Fog = get_fog_amount(d);
+	Out.Fog = get_fog_amount_new(d, vWorldPos.z);
 
 	CLAMP_COLOR_OUTPUT(Out.Color);
 	return Out;
@@ -5974,7 +6114,7 @@ VS_OUTPUT_FLORA_NO_SHADOW vs_flora_no_shadow_sprucemove(float4 vPosition : POSIT
 	//float d = length(P);
   float3 vWorldPos = mul(matWorld,vPosition).xyz;
   float d = distance(vCameraPos.xyz, vWorldPos.xyz);
-	Out.Fog = get_fog_amount(d);
+	Out.Fog = get_fog_amount_new(d, vWorldPos.z);
 
 	CLAMP_COLOR_OUTPUT(Out.Color);
 	return Out;
@@ -6023,7 +6163,7 @@ VS_OUTPUT_FLORA vs_flora_oimleavesmove(uniform const int PcfMode, float4 vPositi
 /* 	float3 P = mul(matWorldView, orgPos).xyz; //position in view space
 	float d = length(P); */
   float d = distance(vCameraPos.xyz, vWorldPos.xyz);
-	Out.Fog = get_fog_amount(d);
+	Out.Fog = get_fog_amount_new(d, vWorldPos.z);
 
 	CLAMP_COLOR_OUTPUT(Out.Color);
 	return Out;
@@ -6058,7 +6198,7 @@ VS_OUTPUT_FLORA_NO_SHADOW vs_flora_no_shadow_oimleavesmove(float4 vPosition : PO
 	//float d = length(P);
   float3 vWorldPos = mul(matWorld,vPosition).xyz;
   float d = distance(vCameraPos.xyz, vWorldPos.xyz);
-	Out.Fog = get_fog_amount(d);
+	Out.Fog = get_fog_amount_new(d, vWorldPos.z);
 
 	CLAMP_COLOR_OUTPUT(Out.Color);
 	return Out;
@@ -6101,7 +6241,7 @@ VS_OUTPUT_FLORA vs_flora_topmove(uniform const int PcfMode, float4 vPosition : P
 /* 	float3 P = mul(matWorldView, orgPos).xyz; //position in view space
 	float d = length(P); */
   float d = distance(vCameraPos.xyz, vWorldPos.xyz);
-	Out.Fog = get_fog_amount(d);
+	Out.Fog = get_fog_amount_new(d, vWorldPos.z);
 
 	CLAMP_COLOR_OUTPUT(Out.Color);
 	return Out;
@@ -6130,7 +6270,7 @@ VS_OUTPUT_FLORA_NO_SHADOW vs_flora_no_shadow_topmove(float4 vPosition : POSITION
 	//float d = length(P);
   float3 vWorldPos = mul(matWorld,vPosition).xyz;
   float d = distance(vCameraPos.xyz, vWorldPos.xyz);
-	Out.Fog = get_fog_amount(d);
+	Out.Fog = get_fog_amount_new(d, vWorldPos.z);
 
 	CLAMP_COLOR_OUTPUT(Out.Color);
 	return Out;
@@ -6175,7 +6315,7 @@ VS_OUTPUT_FLORA vs_flora_topleftmove(uniform const int PcfMode, float4 vPosition
 /* 	float3 P = mul(matWorldView, orgPos).xyz; //position in view space
 	float d = length(P); */
   float d = distance(vCameraPos.xyz, vWorldPos.xyz);
-	Out.Fog = get_fog_amount(d);
+	Out.Fog = get_fog_amount_new(d, vWorldPos.z);
 
 	CLAMP_COLOR_OUTPUT(Out.Color);
 	return Out;
@@ -6206,7 +6346,7 @@ VS_OUTPUT_FLORA_NO_SHADOW vs_flora_no_shadow_topleftmove(float4 vPosition : POSI
 	//float d = length(P);
   float3 vWorldPos = mul(matWorld,vPosition).xyz;
   float d = distance(vCameraPos.xyz, vWorldPos.xyz);
-	Out.Fog = get_fog_amount(d);
+	Out.Fog = get_fog_amount_new(d, vWorldPos.z);
 
 	CLAMP_COLOR_OUTPUT(Out.Color);
 	return Out;
@@ -6251,7 +6391,7 @@ VS_OUTPUT_FLORA vs_flora_toprightmove(uniform const int PcfMode, float4 vPositio
 /* 	float3 P = mul(matWorldView, orgPos).xyz; //position in view space
 	float d = length(P); */
   float d = distance(vCameraPos.xyz, vWorldPos.xyz);
-	Out.Fog = get_fog_amount(d);
+	Out.Fog = get_fog_amount_new(d, vWorldPos.z);
 
 	CLAMP_COLOR_OUTPUT(Out.Color);
 	return Out;
@@ -6282,7 +6422,7 @@ VS_OUTPUT_FLORA_NO_SHADOW vs_flora_no_shadow_toprightmove(float4 vPosition : POS
 //	float d = length(P);
   float3 vWorldPos = mul(matWorld,vPosition).xyz;
   float d = distance(vCameraPos.xyz, vWorldPos.xyz);
-	Out.Fog = get_fog_amount(d);
+	Out.Fog = get_fog_amount_new(d, vWorldPos.z);
 
 	CLAMP_COLOR_OUTPUT(Out.Color);
 	return Out;
@@ -6328,7 +6468,7 @@ VS_OUTPUT_FLORA vs_flora_topleftrightmove(uniform const int PcfMode, float4 vPos
 /* 	float3 P = mul(matWorldView, orgPos).xyz; //position in view space
 	float d = length(P); */
   float d = distance(vCameraPos.xyz, vWorldPos.xyz);
-	Out.Fog = get_fog_amount(d);
+	Out.Fog = get_fog_amount_new(d, vWorldPos.z);
 
 	CLAMP_COLOR_OUTPUT(Out.Color);
 	return Out;
@@ -6360,7 +6500,7 @@ VS_OUTPUT_FLORA_NO_SHADOW vs_flora_no_shadow_topleftrightmove(float4 vPosition :
 //	float d = length(P);
   float3 vWorldPos = mul(matWorld,vPosition).xyz;
   float d = distance(vCameraPos.xyz, vWorldPos.xyz);
-	Out.Fog = get_fog_amount(d);
+	Out.Fog = get_fog_amount_new(d, vWorldPos.z);
 
 	CLAMP_COLOR_OUTPUT(Out.Color);
 	return Out;
@@ -6403,7 +6543,7 @@ VS_OUTPUT_FLORA vs_flora_bottommove(uniform const int PcfMode, float4 vPosition 
 /* 	float3 P = mul(matWorldView, orgPos).xyz; //position in view space
 	float d = length(P); */
   float d = distance(vCameraPos.xyz, vWorldPos.xyz);
-	Out.Fog = get_fog_amount(d);
+	Out.Fog = get_fog_amount_new(d, vWorldPos.z);
 
 	CLAMP_COLOR_OUTPUT(Out.Color);
 	return Out;
@@ -6432,7 +6572,7 @@ VS_OUTPUT_FLORA_NO_SHADOW vs_flora_no_shadow_bottommove(float4 vPosition : POSIT
 	//float d = length(P);
   float3 vWorldPos = mul(matWorld,vPosition).xyz;
   float d = distance(vCameraPos.xyz, vWorldPos.xyz);
-	Out.Fog = get_fog_amount(d);
+	Out.Fog = get_fog_amount_new(d, vWorldPos.z);
 
 	CLAMP_COLOR_OUTPUT(Out.Color);
 	return Out;
@@ -6477,7 +6617,7 @@ VS_OUTPUT_FLORA vs_flora_bottomrightmove(uniform const int PcfMode, float4 vPosi
 /* 	float3 P = mul(matWorldView, orgPos).xyz; //position in view space
 	float d = length(P); */
   float d = distance(vCameraPos.xyz, vWorldPos.xyz);
-	Out.Fog = get_fog_amount(d);
+	Out.Fog = get_fog_amount_new(d, vWorldPos.z);
 
 	CLAMP_COLOR_OUTPUT(Out.Color);
 	return Out;
@@ -6508,7 +6648,7 @@ VS_OUTPUT_FLORA_NO_SHADOW vs_flora_no_shadow_bottomrightmove(float4 vPosition : 
 	//float d = length(P);
   float3 vWorldPos = mul(matWorld,vPosition).xyz;
   float d = distance(vCameraPos.xyz, vWorldPos.xyz);
-	Out.Fog = get_fog_amount(d);
+	Out.Fog = get_fog_amount_new(d, vWorldPos.z);
 
 	CLAMP_COLOR_OUTPUT(Out.Color);
 	return Out;
@@ -6553,7 +6693,7 @@ VS_OUTPUT_FLORA vs_flora_bottomleftmove(uniform const int PcfMode, float4 vPosit
 /* 	float3 P = mul(matWorldView, orgPos).xyz; //position in view space
 	float d = length(P); */
   float d = distance(vCameraPos.xyz, vWorldPos.xyz);
-	Out.Fog = get_fog_amount(d);
+	Out.Fog = get_fog_amount_new(d, vWorldPos.z);
 
 	CLAMP_COLOR_OUTPUT(Out.Color);
 	return Out;
@@ -6584,7 +6724,7 @@ VS_OUTPUT_FLORA_NO_SHADOW vs_flora_no_shadow_bottomleftmove(float4 vPosition : P
 	//float d = length(P);
   float3 vWorldPos = mul(matWorld,vPosition).xyz;
   float d = distance(vCameraPos.xyz, vWorldPos.xyz);
-	Out.Fog = get_fog_amount(d);
+	Out.Fog = get_fog_amount_new(d, vWorldPos.z);
 
 	CLAMP_COLOR_OUTPUT(Out.Color);
 	return Out;
@@ -6627,7 +6767,7 @@ VS_OUTPUT_FLORA vs_flora_leftmove(uniform const int PcfMode, float4 vPosition : 
 /* 	float3 P = mul(matWorldView, orgPos).xyz; //position in view space
 	float d = length(P); */
   float d = distance(vCameraPos.xyz, vWorldPos.xyz);
-	Out.Fog = get_fog_amount(d);
+	Out.Fog = get_fog_amount_new(d, vWorldPos.z);
 
 	CLAMP_COLOR_OUTPUT(Out.Color);
 	return Out;
@@ -6656,7 +6796,7 @@ VS_OUTPUT_FLORA_NO_SHADOW vs_flora_no_shadow_leftmove(float4 vPosition : POSITIO
 	//float d = length(P);
   float3 vWorldPos = mul(matWorld,vPosition).xyz;
   float d = distance(vCameraPos.xyz, vWorldPos.xyz);
-	Out.Fog = get_fog_amount(d);
+	Out.Fog = get_fog_amount_new(d, vWorldPos.z);
 
 	CLAMP_COLOR_OUTPUT(Out.Color);
 	return Out;
@@ -6699,7 +6839,7 @@ VS_OUTPUT_FLORA vs_flora_rightmove(uniform const int PcfMode, float4 vPosition :
 /* 	float3 P = mul(matWorldView, orgPos).xyz; //position in view space
 	float d = length(P); */
   float d = distance(vCameraPos.xyz, vWorldPos.xyz);
-	Out.Fog = get_fog_amount(d);
+	Out.Fog = get_fog_amount_new(d, vWorldPos.z);
 
 	CLAMP_COLOR_OUTPUT(Out.Color);
 	return Out;
@@ -6728,7 +6868,7 @@ VS_OUTPUT_FLORA_NO_SHADOW vs_flora_no_shadow_rightmove(float4 vPosition : POSITI
 	//float d = length(P);
   float3 vWorldPos = mul(matWorld,vPosition).xyz;
   float d = distance(vCameraPos.xyz, vWorldPos.xyz);
-	Out.Fog = get_fog_amount(d);
+	Out.Fog = get_fog_amount_new(d, vWorldPos.z);
 
 	CLAMP_COLOR_OUTPUT(Out.Color);
 	return Out;
@@ -6772,7 +6912,7 @@ VS_OUTPUT_FLORA vs_flora(uniform const int PcfMode, float4 vPosition : POSITION,
 /* 	float3 P = mul(matWorldView, orgPos).xyz; //position in view space
 	float d = length(P); */
   float d = distance(vCameraPos.xyz, vWorldPos.xyz);
-	Out.Fog = get_fog_amount(d);
+	Out.Fog = get_fog_amount_new(d, vWorldPos.z);
 
 	CLAMP_COLOR_OUTPUT(Out.Color);
 	return Out;
@@ -6822,7 +6962,7 @@ VS_OUTPUT_FLORA vs_flora_Instanced(uniform const int PcfMode, float4 vPosition :
 /* 	float3 P = mul(matView, vWorldPos).xyz; //position in view space
 	float d = length(P); */
   float d = distance(vCameraPos.xyz, vWorldPos.xyz);
-	Out.Fog = get_fog_amount(d);
+	Out.Fog = get_fog_amount_new(d, vWorldPos.z);
 
 	CLAMP_COLOR_OUTPUT(Out.Color);
 	return Out;
@@ -6874,7 +7014,7 @@ VS_OUTPUT_FLORA_NO_SHADOW vs_flora_no_shadow(float4 vPosition : POSITION, float4
 	//float d = length(P);
   float3 vWorldPos = mul(matWorld,vPosition).xyz;
   float d = distance(vCameraPos.xyz, vWorldPos.xyz);
-	Out.Fog = get_fog_amount(d);
+	Out.Fog = get_fog_amount_new(d, vWorldPos.z);
 
 	CLAMP_COLOR_OUTPUT(Out.Color);
 	return Out;
@@ -6960,7 +7100,7 @@ VS_OUTPUT_FLORA vs_grass(uniform const int PcfMode, float4 vPosition : POSITION,
 	//apply fog
 	//float d = length(P);
   float d = distance(vCameraPos.xyz, vWorldPos.xyz);
-	Out.Fog = get_fog_amount(d);
+	Out.Fog = get_fog_amount_new(d, vWorldPos.z);
 
 	Out.Color.a = min(1.0h,(1.0h - (d / grass_detail)) * 2.0h);
 
@@ -7044,7 +7184,7 @@ VS_OUTPUT_FLORA_NO_SHADOW vs_grass_no_shadow(float4 vPosition : POSITION, float4
 //	float d = length(P);
   float3 vWorldPos = mul(matWorld,vPosition).xyz;
   float d = distance(vCameraPos.xyz, vWorldPos.xyz);
-	Out.Fog = get_fog_amount(d);
+	Out.Fog = get_fog_amount_new(d, vWorldPos.z);
 
 	Out.Color.a = min(1.0h,(1.0h - (d / grass_detail)) * 2.0h);
 
@@ -7346,7 +7486,7 @@ VS_OUTPUT_MAP vs_main_map(uniform const int PcfMode, float4 vPosition : POSITION
 	//float3 P = mul(matWorldView, vPosition).xyz; //position in view space
 	//float d = length(P);
   float d = distance(vCameraPos.xyz, vWorldPos.xyz);
-	Out.Fog = get_fog_amount(d);//, vWorldPos.z);
+	Out.Fog = get_fog_amount_new(d, vWorldPos.z);
 	CLAMP_COLOR_OUTPUT(Out.Color);
 	return Out;
 }
@@ -7457,7 +7597,7 @@ VS_OUTPUT_MAP_BUMP vs_main_map_bump(uniform const int PcfMode, float4 vPosition 
 /* 	float3 P = mul(matWorldView, vPosition).xyz; //position in view space
 	float d = length(P); */
   float d = distance(vCameraPos.xyz, vWorldPos.xyz);
-	Out.Fog = get_fog_amount(d);//, vWorldPos.z);
+	Out.Fog = get_fog_amount_new(d, vWorldPos.z);
 	CLAMP_COLOR_OUTPUT(Out.Color);
 	return Out;
 }
@@ -7564,7 +7704,7 @@ VS_OUTPUT_MAP_MOUNTAIN vs_map_mountain(uniform const int PcfMode, float4 vPositi
 	//apply fog
 	//float d = length(P);
   float d = distance(vCameraPos.xyz, vWorldPos.xyz);
-	Out.Fog = get_fog_amount(d);//, vWorldPos.z);
+	Out.Fog = get_fog_amount_new(d, vWorldPos.z);
 	CLAMP_COLOR_OUTPUT(Out.Color);
 	return Out;
 }
@@ -7679,7 +7819,7 @@ VS_OUTPUT_MAP_MOUNTAIN_BUMP vs_map_mountain_bump(uniform const int PcfMode, floa
 	//apply fog
 //	float d = length(P);
   float d = distance(vCameraPos.xyz, vWorldPos.xyz);
-	Out.Fog = get_fog_amount(d);//, vWorldPos.z);
+	Out.Fog = get_fog_amount_new(d, vWorldPos.z);
 	CLAMP_COLOR_OUTPUT(Out.Color);
 	return Out;
 }
@@ -7800,7 +7940,7 @@ VS_OUTPUT_MAP_WATER vs_map_water (uniform const bool reflections, float4 vPositi
 	//apply fog
 	//float d = length(P);
   float d = distance(vCameraPos.xyz, vWorldPos.xyz);
-	Out.Fog = get_fog_amount(d);//, vWorldPos.z);
+	Out.Fog = get_fog_amount_new(d, vWorldPos.z);
 	
 	CLAMP_COLOR_OUTPUT(Out.Color);
 	return Out;
@@ -7902,7 +8042,7 @@ VS_DEPTHED_FLARE vs_main_depthed_flare(float4 vPosition : POSITION, float4 vColo
 	float d = length(P); */
   float3 vWorldPos = mul(matWorld,vPosition).xyz;
   float d = distance(vCameraPos.xyz, vWorldPos.xyz);
-	Out.Fog = get_fog_amount(d);
+	Out.Fog = get_fog_amount_new(d, vWorldPos.z);
 
 	CLAMP_COLOR_OUTPUT(Out.Color);
 	return Out;
@@ -8086,7 +8226,7 @@ VS_OUTPUT_OCEAN vs_main_ocean(float4 vPosition : POSITION, float2 tc : TEXCOORD0
 /* 	float3 P = mul(matWorldView, vPosition).xyz; //position in view space
 	float d = length(P); */
   float d = distance(vCameraPos.xyz, vWorldPos.xyz);
-	Out.Fog = get_fog_amount(d);//, vWorldPos.z);
+	Out.Fog = get_fog_amount_new(d, vWorldPos.z);
 	
 	
 	//Out.PosWater.xyz = vNormal;
@@ -8232,7 +8372,7 @@ VS_OUTPUT_CLOTH1 vs_cloth_render1(uniform const int PcfMode, /*float3 vPositionR
 /* 	float3 P = mul(matView, vWorldPos).xyz; //position in view space
 	float d = length(P); */
   float d = distance(vCameraPos.xyz, vWorldPos.xyz);
-	Out.Fog = get_fog_amount(d);//, vWorldPos.z);
+	Out.Fog = get_fog_amount_new(d, vWorldPos.z);
 	
 	return Out;
 }
@@ -8900,7 +9040,7 @@ VS_OUTPUT_FLORA vs_flora_billboards(uniform const int PcfMode,
 /* 	float3 P = mul(matWorldView, vPosition).xyz; //position in view space
 	float d = length(P); */
   //float d = distance(vCameraPos.xyz, vWorldPos.xyz);
-	Out.Fog = get_fog_amount(dist_to_vertex);//, vWorldPos.z);
+	Out.Fog = get_fog_amount_new(dist_to_vertex, vWorldPos.z);
 	CLAMP_COLOR_OUTPUT(Out.Color);
 	return Out;
 }
@@ -8974,7 +9114,7 @@ VS_OUTPUT_BUMP vs_main_bump_billboards (uniform const int PcfMode, float4 vPosit
 	//apply fog
 	//float d = length(P);
   //float d = distance(vCameraPos.xyz, vWorldPos.xyz);
-	Out.Fog = get_fog_amount(dist_to_vertex);//, vWorldPos.z);
+	Out.Fog = get_fog_amount_new(dist_to_vertex, vWorldPos.z);
 
 	CLAMP_COLOR_OUTPUT(Out.VertexColor);
 	return Out;

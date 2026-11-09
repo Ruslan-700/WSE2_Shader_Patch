@@ -59,7 +59,13 @@
 ////////////////////////////////////////////////////////////////////////////////
 //definitions: 
 #define NUM_LIGHTS					10
-#define NUM_SIMUL_LIGHTS			4
+// How many point lights may light one mesh. It is not a second pool: NUM_LIGHTS above is
+// the pool, every point light of the render context, and this says how many of them one
+// mesh is allowed to pick. Raising it to the pool size costs constant registers and no
+// work, because the loops that read iLightIndices run iLightPointCount times, which is how
+// many lamps are really in range. The engine still decides the number, clamped to whatever
+// this array turns out to declare, so an effect left at four keeps behaving like one.
+#define NUM_SIMUL_LIGHTS			NUM_LIGHTS
 #define NUM_WORLD_MATRICES			32
 
 #define PCF_NONE					0
@@ -168,7 +174,7 @@
 	float4 texture_offset = {0,0,0,0};
 
 	int iLightPointCount;
-	int	   iLightIndices[NUM_SIMUL_LIGHTS] = { 0, 1, 2, 3 };
+	int	   iLightIndices[NUM_SIMUL_LIGHTS] = { 0, 1, 2, 3, 4, 5, 6, 7, 8, 9 };
 	
 	bool bUseMotionBlur = false;
 	float4x4 matMotionBlur;
@@ -212,6 +218,19 @@
 	float2 vWse2FoliageClip = {0.05f, 0.1f};
 
 	float fFogDensity = 0.05f;
+	// Height fog. x: the height the air starts thickening below, in world units. y: one over
+	// the distance it takes to thicken, so the shader multiplies rather than divides. z: how
+	// much thicker it gets at the bottom. w: zero when the scene wants none, and zero for a
+	// caller that must not have it at all - the world map, whose heights are single digit map
+	// units and would be swamped by any threshold meant for a scene in metres. The engine
+	// decides that one, so no shader here has to know which caller it is serving.
+	//
+	// Not behind the shader model 3 gate, and deliberately: this one is reached through a
+	// script operation, and a module calling an operation on a model 2 machine would get
+	// nothing at all with nothing to say why.
+	//
+	// All zeroes means off, which is what an engine that does not know this parameter sends.
+	float4 vHeightFog = {0.0f, 0.0f, 0.0f, 0.0f};
 
 	float3 vSkyLightDir;
 	float4 vSkyLightColor;
@@ -228,6 +247,15 @@
 	
 	float3 vLightPosDir[NUM_LIGHTS];
 	float4 vLightDiffuse[NUM_LIGHTS];
+	// One over the square of each lamp's range, which is what point_light_window needs and
+	// saves a divide per lamp per vertex. An array of its own rather than a fourth component
+	// of vLightPosDir, which would have cost nothing in registers, because a float3 array
+	// already occupies whole ones and wastes the w. But widening that parameter would mean
+	// an engine predating this one writes three floats per element into a four float
+	// parameter and scrambles every lamp position - a worse failure than ten registers. Zero
+	// is the default and means the engine never said, so the window is off and the lamp
+	// behaves exactly as it always did.
+	float vLightRangeSqInv[NUM_LIGHTS] = { 0, 0, 0, 0, 0, 0, 0, 0, 0, 0 };
 	float4 vPointLightColor;	//agerage color of lights
 	
 	float reflection_factor;
@@ -240,6 +268,26 @@
 	float4 vDepthRT_HalfPixel_ViewportSizeInv;
 
 	float fShadowMapNextPixel = 1.0f / 4096;
+#if defined (SHADER_MODEL_3)
+	// Spreads the shadow lookup over a wider patch of the shadow map than the single texel
+	// the stamp in GetSunAmount covers, which is what turns a shadow edge from a staircase
+	// into a gradient. A bool rather than a width, because only a bool becomes a boolean
+	// constant register: fxc gives `if b0` a real branch and flattens a comparison against
+	// an int into both paths plus a select, taps and all. The default is load-bearing - an
+	// engine that knows nothing of this parameter leaves it false and the shader behaves
+	// exactly as it always did.
+	bool bSoftShadows = false;
+	// How far that patch reaches, in texels, per axis. The engine works it out from the size
+	// of the shadow map box in metres and the resolution the player picked, so the blur is a
+	// width on the ground instead of a width in the map: a generated battle map covers up to
+	// 1023 m in the same texels a handmade scene spends on 200. Per axis, because the box is
+	// fitted to the scene and is rarely square.
+	//
+	// Two is what the shader did before anyone sent anything, so an engine that does not know
+	// this parameter leaves the old kernel exactly as it was.
+	float2 vShadowMapSoftTexels = float2(2.0f, 2.0f);
+#endif
+
 	float fShadowMapSize = 4096;
 
 	static const float input_gamma = 2.2f;
@@ -450,12 +498,75 @@ float GetSunAmount(uniform const int PcfMode, float4 ShadowTexCoord, float2 Shad
 	float sun_amount;
 	if (PcfMode == PCF_NVIDIA)
 	{
+#if defined (SHADER_MODEL_3)
+		if (bSoftShadows)
+		{
+			// A tap here is already a hardware 2x2 comparison, so nine of them spaced two
+			// texels apart tile a 6x6 footprint with neither gaps nor overlap: three times
+			// the width of the single tap below, for nine times its fetches. Two texels is
+			// also the widest spacing that tiles - beyond it the taps leave gaps - so the
+			// engine only ever asks for less, which overlaps them and narrows the footprint
+			// smoothly down to a single tap.
+			//
+			// Weighted as a triangle, and that weighting is the whole of the shimmer that was
+			// reported at the edge of a shadow in Native: tiling the taps settles coverage,
+			// which is what the spacing was chosen for, but averaging them is a box filter -
+			// continuous in value and not in slope, so a pixel crossing the box's edge makes
+			// the penumbra step. Nine multiplies, no new fetches, same footprint.
+			const float3 pcfWeights = float3(1.0f, 2.0f, 1.0f);
+
+			sun_amount = 0.0f;
+
+			[unroll] for (int y = -1; y <= 1; ++y)
+			{
+				[unroll] for (int x = -1; x <= 1; ++x)
+					sun_amount += tex2Dproj(ShadowmapTextureSampler, ShadowTexCoord + float4(float2(x, y) * vShadowMapSoftTexels * fShadowMapNextPixel, 0.0f, 0.0f)).r
+						* (pcfWeights[x + 1] * pcfWeights[y + 1]);
+			}
+
+			sun_amount *= 1.0f / 16.0f;
+		}
+		else
+#endif
 		//sun_amount = tex2D(ShadowmapTextureSampler, ShadowTexCoord).r;
 		sun_amount = tex2Dproj(ShadowmapTextureSampler, ShadowTexCoord).r;
 	}
 	else
 	{
 		float2 lerps = frac(ShadowTexelPos);
+#if defined (SHADER_MODEL_3)
+		if (bSoftShadows)
+		{
+			// The same thing where the comparison is done by hand: a triangle filter whose
+			// reach the engine gives in texels, taken on the very texel grid the stamp below
+			// lands on. The four taps cover a reach of two, and at a reach of one the outer two
+			// weights are zero and the inner two are the bilinear stamp itself, so the whole
+			// range from soft to plain is one continuous dial.
+			//
+			// Normalised by the weights that were actually used rather than by a constant. That
+			// is what lets the reach be a fraction of a texel: at anything but a whole number
+			// the total varies with the sub-texel position, and a constant divisor would make a
+			// surface pulse as the camera slid across it.
+			float4 taps = float4(-1.0f, 0.0f, 1.0f, 2.0f);
+			float4 wx = max(0.0f, vShadowMapSoftTexels.x - abs(taps - lerps.x));
+			float4 wy = max(0.0f, vShadowMapSoftTexels.y - abs(taps - lerps.y));
+
+			sun_amount = 0.0f;
+
+			[unroll] for (int y = 0; y < 4; ++y)
+			{
+				[unroll] for (int x = 0; x < 4; ++x)
+				{
+					float2 tex = ShadowTexCoord.xy + float2(x - 1, y - 1) * fShadowMapNextPixel;
+					sun_amount += ((tex2D(ShadowmapTextureSampler, tex).r < ShadowTexCoord.z)? 0.0f: 1.0f) * wx[x] * wy[y];
+				}
+			}
+
+			sun_amount /= dot(wx, 1.0f) * dot(wy, 1.0f);
+		}
+		else
+		{
+#endif
 		//read in bilerp stamp, doing the shadow checks
 		float sourcevals[4];
 		sourcevals[0] = (tex2D(ShadowmapTextureSampler, ShadowTexCoord.xy).r < ShadowTexCoord.z)? 0.0f: 1.0f;
@@ -465,6 +576,9 @@ float GetSunAmount(uniform const int PcfMode, float4 ShadowTexCoord, float2 Shad
 
 		// lerp between the shadow values to calculate our light amount
 		sun_amount = lerp(lerp(sourcevals[0], sourcevals[1], lerps.x), lerp(sourcevals[2], sourcevals[3], lerps.x), lerps.y);
+#if defined (SHADER_MODEL_3)
+		}
+#endif
 	}
 	return sun_amount;
 }
@@ -480,8 +594,22 @@ float get_fog_amount(float d)
 
 float get_fog_amount_new(float d, float wz)
 {
-	//you can implement world.z based algorithms here
-	return get_fog_amount(d);
+	// Air is thicker lower down, so mist pools in the hollows while the hilltops stand clear.
+	// Below the base the exponent is clamped at zero, so the thickening stops growing rather
+	// than running away underground.
+	float below = exp2(-max(wz - vHeightFog.x, 0.0f) * vHeightFog.y);
+
+	// THE MULTIPLIER CAN NEVER GO BELOW ONE, and that is the whole compatibility argument -
+	// a property of the expression rather than a setting that could be tuned wrong. A module
+	// that asks for thick fog to limit visibility gets air at least as thick everywhere as it
+	// asked for, and thicker only down in the hollows; nothing anywhere becomes clearer than
+	// it was. Do not "simplify" this into a lerp that can dip under one.
+	float thicker = 1.0f + vHeightFog.z * vHeightFog.w * below;
+
+	// Folded into the distance because the fog is exp2(-d * density): scaling d by the
+	// multiplier is exactly scaling the density by it, and costs one instruction instead of
+	// a second exp2.
+	return get_fog_amount(d * thicker);
 }
 
 ////////////////////////////////////////
@@ -533,6 +661,18 @@ float face_NdotL(float3 n, float3 l)
 	return saturate(max(0.2f * (wNdotL + 0.9f),wNdotL));
 }
 
+// Scales 1/d^2 down to nothing by the time the lamp's range is reached. The shape is
+// 1 - (d/r)^4, squared: it sits near one through the first half of the radius and only
+// bends in the outer part, so a lamp looks the same close up and merely stops having the
+// tail that used to be cut off mid-air. Zero range means the engine never told us, and the
+// window is then off, which is what an effect loaded by an older engine wants.
+float point_light_window(float LD, float rangeSqInv)
+{
+	float t = saturate(LD * rangeSqInv);
+	t = 1.0f - t * t;
+	return t * t;
+}
+
 float4 calculate_point_lights_diffuse(const float3 vWorldPos, const float3 vWorldN, const bool face_like_NdotL, const bool exclude_0) 
 {
 	const int exclude_index = 0;
@@ -548,7 +688,7 @@ float4 calculate_point_lights_diffuse(const float3 vWorldPos, const float3 vWorl
 			float3 L = normalize(point_to_light);
 			float wNdotL = dot(vWorldN, L);
 			
-			float fAtten = VERTEX_LIGHTING_SCALER / LD;
+			float fAtten = VERTEX_LIGHTING_SCALER / LD * point_light_window(LD, vLightRangeSqInv[i]);
 			//compute diffuse color
 			if(face_like_NdotL) {
 				total += max(0.2f * (wNdotL + 0.9f), wNdotL) * vLightDiffuse[i] * fAtten;
@@ -598,7 +738,7 @@ float4 calculate_point_lights_specular(const float3 vWorldPos, const float3 vWor
 			float LD = dot(point_to_light, point_to_light);
 			float3 L = normalize(point_to_light);
 					
-			float fAtten = VERTEX_LIGHTING_SPECULAR_SCALER / LD;
+			float fAtten = VERTEX_LIGHTING_SPECULAR_SCALER / LD * point_light_window(LD, vLightRangeSqInv[i]);
 				
 			float3 vHalf = normalize( vWorldView + L );
 			total += fAtten * vLightDiffuse[i] * pow( saturate(dot(vHalf, vWorldN)), fMaterialPower); 
