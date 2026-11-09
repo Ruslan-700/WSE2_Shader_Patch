@@ -810,3 +810,113 @@ technique postFX_smaa_blend	{ pass P0 { VertexShader = compile vs_3_0 vs_main_po
 technique postFX_smaa_show	{ pass P0 { VertexShader = vs_main_postFX_compiled; PixelShader = compile ps_3_0 ps_main_postFX_smaa_show(); } }
 
 #endif
+
+/////////////////////////////////////////////////////////////////////////////////////
+// The frame's own depth, turned into the one every reader of the depth target expects.
+//
+// The depth pre-pass draws the whole scene a second time with shaders of its own, which is
+// why a surface the frame animates ends up in the depth where it is not. A depth buffer the
+// driver lets us read back needs no second pass at all: it was written by the very shaders
+// that drew the frame, so there is nothing left for the two to disagree about.
+//
+// What it holds is not what the readers want, though. A depth buffer stores the WINDOW depth,
+// which is hyperbolic - most of its range spent on the nearest few metres - while the target
+// filled by the pre-pass holds Out.Pos.z / far_clip, which for a standard projection is
+// (viewZ - near) / (far - near): linear in view space, which is what SSAO turns back into a
+// distance with one multiply and an add.
+//
+// The conversion between them is exact. With zw the window depth, n the near plane and f the
+// far one:
+//
+//     viewZ  = n*f / (f - zw*(f - n))
+//     stored = (viewZ - n) / (f - n) = n*zw / (f - zw*(f - n))
+//
+// g_FrameDepth_Projection carries (n, f, f - n). Nothing else about the camera is needed.
+//
+// Point sampling is not asked for and is not needed: this pass covers the target one texel
+// for one texel, so every fetch lands on a texel centre and linear filtering returns exactly
+// the same value it would.
+float4 g_FrameDepth_Projection;
+
+float4 ps_main_postFX_frame_depth(float2 texCoord: TEXCOORD0) : COLOR
+{
+	float zw = tex2D(postFX_sampler0, texCoord).r;
+
+	// The far plane writes zw = 1, where the expression below returns exactly 1 as well -
+	// the sky comes out at the far distance rather than at a division by nothing.
+	// Written as n + (f - n)*(1 - zw) rather than the f - zw*(f - n) it is equal to, because
+	// the two are equal in algebra and not in arithmetic. At the far plane zw is one, and the
+	// second form subtracts two nearly equal large numbers: 1000 - 999.9 comes out as
+	// 0.10003662 in single precision instead of 0.1, and the result lands three ten
+	// thousandths below one across the whole sky. This form computes 1 - zw exactly there -
+	// it is zero - and returns n/n, which is exactly one.
+	//
+	// It would never have been noticed without the comparison view amplifying it a
+	// hundredfold, and it would never have mattered: nothing reads the depth at the far
+	// plane. It is fixed because a comparison with a known error in it cannot be used to
+	// judge anything else.
+	float stored = (g_FrameDepth_Projection.x * zw)
+		/ (g_FrameDepth_Projection.x + g_FrameDepth_Projection.z * (1.0f - zw));
+
+	return stored;
+}
+
+technique postFX_frame_depth	{ pass P0 { VertexShader = vs_main_postFX_compiled; PixelShader = compile ps_2_0 ps_main_postFX_frame_depth(); } }
+
+// The two depths side by side, which is the only question worth asking while both exist.
+// Stage zero is the depth pre-pass target, stage one the same quantity taken from the frame's
+// own depth buffer. They must agree everywhere except where they are MEANT to differ: the
+// water surface and the soft particles are in neither, and whatever the pre-pass leaves out
+// of its own accord is in the second only.
+//
+// The difference is shown signed and amplified, because what matters is not how large it is
+// but whether it is anywhere at all:
+//
+//   green   the frame's depth is NEARER - something the pre-pass did not write, or wrote further
+//   red     the pre-pass is nearer - something it wrote that the frame does not have there,
+//           which is exactly the shape a ghost takes
+//   grey    agreement, shaded by the depth itself so the scene stays readable underneath
+//
+// The magnitude is banded by decade rather than scaled, because a single gain cannot answer the
+// question this view is for. Everything from a millimetre to a hundred metres saturates one
+// channel at a hundredfold, and the hypotheses worth telling apart are separated by exactly
+// that span: a fragment that lost the pre-pass's own biased z-test to its neighbour is a
+// centimetre or two out, a record missing from the pre-pass altogether is tens of metres out.
+//
+// Three bands, and the channel value is the reading:
+//
+//     a third  - a centimetre to a decimetre
+//     two thirds - a decimetre to a metre
+//     full     - a metre and beyond
+//
+// Below a centimetre nothing is drawn: that is the depth target's own quantisation and the
+// slope-scaled bias, neither of which is a disagreement about where a surface is.
+//
+// Green still means the pre-pass is the farther of the two, red that it is the nearer, so what
+// the view meant before it still means. The scene underneath is dimmer than the lowest band so
+// that the bands stay separable from it by value alone.
+float4 ps_main_postFX_depth_diff(float2 texCoord: TEXCOORD0) : COLOR
+{
+	float prePass = tex2D(postFX_sampler0, texCoord).r;
+	float frame = tex2D(postFX_sampler1, texCoord).r;
+
+	// Far minus near: the stored fraction times this is the distance, by the construction of the
+	// resolve pass above. A kilometre is the stand-in for a view that has not resolved yet.
+	float range = max(g_FrameDepth_Projection.z, 1.0f);
+	float size = abs(prePass - frame) * range;
+
+	// Both distances, each over 32 metres, which is 12 cm a level: red is what the frame holds,
+	// blue what the pre-pass holds. Where they agree the two channels are equal and the pixel is
+	// an even purple, so the view checks itself - the scene has to come out neutral everywhere
+	// except where something is genuinely wrong.
+	//
+	// Green keeps the band, and only above a decimetre, so that a disagreement worth reading is
+	// still findable at a glance without colouring the quantisation noise of the far field.
+	float3 colour = float3(saturate(frame * range / 32.0f), 0.0f, saturate(prePass * range / 32.0f));
+
+	colour.g = size >= 0.10f ? (size >= 1.00f ? 1.0f : 0.5f) : 0.0f;
+
+	return float4(colour, 1.0f);
+}
+
+technique postFX_depth_diff	{ pass P0 { VertexShader = vs_main_postFX_compiled; PixelShader = compile ps_2_0 ps_main_postFX_depth_diff(); } }
