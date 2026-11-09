@@ -77,6 +77,16 @@ struct VS_OUTPUT_EARLYZ
 	float  Depth : TEXCOORD1;
 };
 
+// The billboard card's output: the plain one plus how far the module has faded it, which has to
+// reach the pixel because that is where the frame decides the card's fate too.
+struct VS_OUTPUT_EARLYZ_FADE
+{
+	float4 Pos   : POSITION;
+	float2 Tex0  : TEXCOORD0;
+	float  Depth : TEXCOORD1;
+	float  Fade  : TEXCOORD2;
+};
+
 // Copied out of this module's mbsrc.fx and not adapted. If one of the two is ever touched
 // the other has to be touched with it, or the silhouette and the plant part company.
 float3 CalcFloraVertexAnimation(float2 Offset)
@@ -387,49 +397,37 @@ VS_OUTPUT_EARLYZ vs_earlyz_skinned(float4 vPosition : POSITION, float2 tc : TEXC
 	return Out;
 }
 
-// The billboard card of a tree, and the whole of why the frame may not be drawing it.
+// Thrown away the way the FRAME throws it, which is not by throwing anything: the frame
+// multiplies the vertex colour's alpha by the fade and lets the material's alpha test decide,
+// per pixel. The first version of this put the vertex at z = -1 instead, and that is a quieter
+// fault than it looks - a card's four corners are at different distances, so at the boundary
+// some go and some stay, Direct3D clips the triangle against the near plane and re-tessellates
+// it, and the wedge that survives is written at z = -1 over the far clip: nearer than anything
+// in the scene. In Napoleonic Wars it stood in the depth as a bright sliver across the view.
 //
-// Two things hide that card as the eye comes closer, and the first version of this knew only
-// one of them. The hard one: vs_main_bump_billboards throws the card behind the near plane
-// inside flora_detail_clip, because the real tree is drawn there instead. The quiet one, and
-// the one that reaches further: BOTH billboard shaders fade the card out by distance,
-//
-//     alpha_val = saturate(0.5 + (dist - flora_detail_fade) / flora_detail_fade_inv)
-//
-// and multiply the vertex colour alpha by it. At the shipped detail distance that is zero
-// inside twenty five metres, where the hard clip only reaches ten - so between the two the
-// card is drawn in the frame and invisible, while this pass wrote it solid. The depth then
-// holds a flat still card through a swaying crown, which is what pale, motionless leaves are.
-//
-// So the test here is the fade, not the clip: where the card contributes nothing to the
-// frame it contributes nothing here either. It covers the hard clip as well, that distance
-// being the shorter of the two, and it serves both billboard records - the flora one has its
-// clip commented out and only the fade, which is exactly the case the clip alone missed.
-//
-// Thrown away the same way the frame throws it, behind the near plane, rather than by clip():
-// the frame drops the whole card, so the two have to agree about the card and not about
-// pixels. The constants are the module's own and have to stay equal to them.
-VS_OUTPUT_EARLYZ vs_earlyz_billboard(float4 vPosition : POSITION, float2 tc : TEXCOORD0)
+// So the fade travels to the pixel and is tested there, against the same product the frame
+// tests - texture alpha times the fade - and the same reference the engine sends.
+VS_OUTPUT_EARLYZ_FADE vs_earlyz_billboard(float4 vPosition : POSITION, float2 tc : TEXCOORD0)
 {
-	VS_OUTPUT_EARLYZ Out;
+	VS_OUTPUT_EARLYZ_FADE Out;
 
 	float4 vWorldPos = (float4)mul(matWorld, vPosition);
 	float3 view_vec = (vCameraPos.xyz - vWorldPos.xyz);
 	float dist_to_vertex = length(view_vec);
-	float alpha_val = saturate(0.5f + ((dist_to_vertex - flora_detail_fade) / flora_detail_fade_inv));
 
-	if (alpha_val <= 0.0f)
-	{
-		Out.Pos = float4(0, 0, -1, 1);
-	}
-	else
-	{
-		Out.Pos = mul(matWorldViewProj, vPosition);
-	}
-
+	Out.Pos = mul(matWorldViewProj, vPosition);
 	Out.Depth = Out.Pos.z / far_clip;
 	Out.Tex0 = tc;
+	Out.Fade = saturate(0.5f + ((dist_to_vertex - flora_detail_fade) / flora_detail_fade_inv));
 	return Out;
+}
+
+// The card's own pixel test. The fade is the module's, the reference the engine's, and the
+// product of the two with the texture is what the frame's alpha test sees.
+float4 ps_earlyz_billboard(VS_OUTPUT_EARLYZ_FADE In) : COLOR
+{
+	clip(tex2D(earlyz_alphatest_sampler, In.Tex0).a * In.Fade - alpha_ref);
+	return In.Depth;
 }
 
 float4 ps_earlyz_solid(VS_OUTPUT_EARLYZ In) : COLOR
@@ -464,8 +462,8 @@ EARLYZ_TECHNIQUE(earlyz_skinned_alphatested_shader,           vs_earlyz_skinned,
 
 // Named after the records rather than after the job, because that is how the engine finds a
 // twin. Both billboard records get it: the fade above is what hides either of them.
-EARLYZ_TECHNIQUE(earlyz_tree_billboards_dot3_alpha,           vs_earlyz_billboard, ps_earlyz_alphatested)
-EARLYZ_TECHNIQUE(earlyz_tree_billboards_flora,                vs_earlyz_billboard, ps_earlyz_alphatested)
+EARLYZ_TECHNIQUE(earlyz_tree_billboards_dot3_alpha,           vs_earlyz_billboard, ps_earlyz_billboard)
+EARLYZ_TECHNIQUE(earlyz_tree_billboards_flora,                vs_earlyz_billboard, ps_earlyz_billboard)
 
 // The module's own cut on top of the engine's reference, one per component.
 #define EARLYZ_MODULE_CUTOUT_PS(name, clip_component) \
