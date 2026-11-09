@@ -571,7 +571,24 @@ float4 ps_main_postFX_godrays_mask(float2 texCoord: TEXCOORD0) : COLOR
 	// (rglRenderer.cpp, renderMeshEarlyZ), so each of those is left reading as sky and would
 	// otherwise stand in the mask as a source of its own - a bright patch trailing a shaft
 	// toward the sun from wherever it happens to be.
-	float3 color = max(0.0f, tex2D(postFX_sampler0, texCoord).rgb - g_GodRays_Settings.w);
+	// And the floor rises with the air. A threshold that is a fixed fraction of white asks
+	// "is this pixel bright", when the question a shaft needs answered is "is this pixel
+	// brighter than the sky around it" - and those are the same question only while the sky
+	// is dark enough to leave room between them.
+	//
+	// Measured in Napoleonic Wars, in fog: at the shipped 0.5 the whole sky passed, the mask
+	// came out even, a radial blur of an even mask is even, and the sky took a flat +10 that
+	// clipped it - 68% of the sky pure white against 26% with the shafts off. The clouds went
+	// with it. Raised by hand to 0.9 the same scene came back to 32%, which is the shafts
+	// doing what they are for.
+	//
+	// The fog colour is what a distant surface fades to, so it IS the floor of the sky's
+	// brightness, in fog and in clear air alike - and it is already in the same space as the
+	// scene colour sampled here, which the occlusion proves by subtracting one from the other
+	// a hundred lines up. Whichever of the two is higher wins: a clear day keeps the setting
+	// the player chose, a white-out raises it to the only number that means anything there.
+	float floor = max(g_GodRays_Settings.w, max(g_SSAO_FogColor.r, max(g_SSAO_FogColor.g, g_SSAO_FogColor.b)));
+	float3 color = max(0.0f, tex2D(postFX_sampler0, texCoord).rgb - floor);
 
 	return float4(color * sky, 1.0f);
 }
