@@ -299,6 +299,37 @@ float4 ps_earlyz_alphatested(VS_OUTPUT_EARLYZ In) : COLOR
 	return In.Depth;
 }
 
+// How far the generated hair is swayed. Ours, and the engine sends it here per mesh and behind
+// the same flag the frame uses, so a helmet sitting on the hair material stands still in both.
+// Zero is an engine that does not know the parameter, and then this twin is the plain one.
+float fWse2HairSway = 0.0f;
+
+// The hair, which the net was otherwise holding out of the depth: its technique reads the clock,
+// and a record that reads the clock with no twin is kept out, where it reads as see-through in
+// everything that samples the depth. A centimetre of sway is far less wrong than that.
+//
+// The expression is mbsrc.fx's own, checked against it at build time. Only the ENDS move - the
+// ramp is what keeps a crown braid from sliding around the skull - and the texture coordinate is
+// deliberately left alone there, so it is left alone here too.
+VS_OUTPUT_EARLYZ vs_earlyz_hair(float4 vPosition : POSITION, float2 tc : TEXCOORD0)
+{
+	VS_OUTPUT_EARLYZ Out;
+
+	float hang = saturate((0.02f - vPosition.y) * 8.0f);
+
+	float3 sway;
+	sway.x = 0.0100f * sin(5.0f * vPosition.y + 2.0f * time_var) * hang;
+	sway.y = 0.0f;
+	sway.z = 0.0080f * sin(4.0f * vPosition.y + 1.7f * time_var) * hang;
+
+	vPosition.xyz += sway * fWse2HairSway;
+
+	Out.Pos = mul(matWorldViewProj, vPosition);
+	Out.Depth = Out.Pos.z / far_clip;
+	Out.Tex0 = tc;
+	return Out;
+}
+
 #define EARLYZ_TECHNIQUE(name, vs, ps) \
 	technique name \
 	{ \
@@ -320,6 +351,10 @@ EARLYZ_TECHNIQUE(earlyz_skinned_alphatested_shader,           vs_earlyz_skinned,
 // twin. Both billboard records get it: the fade above is what hides either of them.
 EARLYZ_TECHNIQUE(earlyz_tree_billboards_dot3_alpha,           vs_earlyz_billboard, ps_earlyz_billboard)
 EARLYZ_TECHNIQUE(earlyz_tree_billboards_flora,                vs_earlyz_billboard, ps_earlyz_billboard)
+
+// Alpha tested: the one material on this record carries a test at 128, and hair without it is a
+// solid card.
+EARLYZ_TECHNIQUE(earlyz_hair_shader_aniso,                    vs_earlyz_hair,      ps_earlyz_alphatested)
 
 // The one addition, under a name of its own so that an engine which knows nothing of it
 // simply does not find it and keeps using the alphatested technique above.

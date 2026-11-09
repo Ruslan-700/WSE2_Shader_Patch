@@ -663,6 +663,57 @@ float4 ps_earlyz_alphatested(VS_OUTPUT_EARLYZ In) : COLOR
 	return In.Depth;
 }
 
+// Viking Conquest's hair, which the net was holding out of the depth and which therefore read as
+// see-through in everything that samples it. Both of its hair shaders read the clock, so both
+// need a twin; only one of them sways the strands.
+//
+// The coordinate matters as much as the position here. These materials carry alpha test 128, so
+// the silhouette is cut from the texture - and both shaders scroll that coordinate by a hundredth
+// with time. A twin that swayed the vertex and handed over an unscrolled coordinate would cut the
+// strands in one place while the frame cut them in another, which is the fault the season foliage
+// taught, with the pieces in the same order.
+//
+// The constants and the branches are the module's own, copied rather than retyped and checked
+// against its source at build time.
+VS_OUTPUT_EARLYZ vs_earlyz_hair_aniso(float4 vPosition : POSITION, float2 tc : TEXCOORD0)
+{
+	VS_OUTPUT_EARLYZ Out;
+
+	float2 Period = float2(25,20);
+	float2 Amplitude = float2(0.01,0.008);
+
+	if (vPosition.y < 0.08)
+	{
+		vPosition.x = vPosition.x + Amplitude.x * sin(Period.x * vPosition.y + 2*time_var);
+		vPosition.z = vPosition.z + Amplitude.y * sin(Period.y * vPosition.y + 2*time_var);
+	}
+	else if (vPosition.z > 0.085)
+	{
+		vPosition.x = vPosition.x + (Amplitude.y*0.35) * sin(Period.x * vPosition.y + 1.7*time_var);
+		vPosition.y = vPosition.y + (Amplitude.y*0.2) * sin(Period.y * vPosition.z + 1*time_var);
+	}
+
+	Out.Pos = mul(matWorldViewProj, vPosition);
+	Out.Depth = Out.Pos.z / far_clip;
+	Out.Tex0 = tc + 0.01*float2(sin(Period.x * tc.y + 1.5*time_var), 0);
+	return Out;
+}
+
+// The still one. It does not move a vertex, but it scrolls the same coordinate, so without a twin
+// it was held out for exactly the same reason and the cut-out has to follow in exactly the same
+// way.
+VS_OUTPUT_EARLYZ vs_earlyz_hair_aniso_static(float4 vPosition : POSITION, float2 tc : TEXCOORD0)
+{
+	VS_OUTPUT_EARLYZ Out;
+
+	float2 Period = float2(25,20);
+
+	Out.Pos = mul(matWorldViewProj, vPosition);
+	Out.Depth = Out.Pos.z / far_clip;
+	Out.Tex0 = tc + 0.01*float2(sin(Period.x * tc.y + 1.5*time_var), 0);
+	return Out;
+}
+
 #define EARLYZ_TECHNIQUE(name, vs, ps) \
 	technique name \
 	{ \
@@ -813,6 +864,11 @@ EARLYZ_TECHNIQUE(earlyz_dot3_bark,                      vs_earlyz_bark,         
 // nothing wherever there is no test, either choice would have been correct here - this is
 // only the cheaper one.
 EARLYZ_TECHNIQUE(earlyz_standart_noskin_bump_specmap_high_sails, vs_earlyz_sails,         ps_earlyz_solid)
+
+// Alpha tested, unlike the bark and the sail above: these three materials really do carry a test,
+// at 128, and hair without it is a solid card.
+EARLYZ_TECHNIQUE(earlyz_hair_shader_aniso,              vs_earlyz_hair_aniso,         ps_earlyz_alphatested)
+EARLYZ_TECHNIQUE(earlyz_hair_shader_aniso_static,       vs_earlyz_hair_aniso_static,  ps_earlyz_alphatested)
 
 // And the instanced record, which takes the stock instanced shader because the module does
 // not sway instanced foliage either - its own call to the wind is commented out inside
