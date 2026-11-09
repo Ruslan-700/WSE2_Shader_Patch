@@ -498,6 +498,31 @@ technique postFX_ssao_apply	{ pass P0 { VertexShader = vs_main_postFX_compiled; 
 technique postFX_ssao_show	{ pass P0 { VertexShader = vs_main_postFX_compiled; PixelShader = compile ps_3_0 ps_main_postFX_ssao_show(); } }
 
 // ---------------------------------------------------------------------------------------
+// The depth texture itself, put on the screen.
+//
+// Everything else here reads that texture and shows a CONSEQUENCE of what is in it, and a
+// consequence can be explained four different ways - which is how four rounds went past on
+// a ghost crown that moved at its own speed. This shows the thing rather than its effect:
+// whatever stands in the depth is drawn, and whether it sways with the plant or stands
+// still is then a matter of looking rather than of inference.
+//
+// Near is bright. The scale is arbitrary and generous on purpose - a crown twenty metres
+// off has to be clearly brighter than the sky behind it at any far clip the scene uses.
+float4 ps_main_postFX_depth_show(float2 texCoord: TEXCOORD0) : COLOR
+{
+	// Stage zero, because the stage IS the sampler: renderPostFxNode sets the texture of
+	// pass i into postFX_texture[i], so a shader reading one number and a node binding
+	// another does not fail - it silently reads whatever the stage was left holding. Here
+	// that was the bloom blur of the frame before, which looks enough like a scene to be
+	// mistaken for one.
+	float depth = tex2D(postFX_sampler0, texCoord).r;
+
+	return float4(saturate(1.0f - depth * 20.0f).xxx, 1.0f);
+}
+
+technique postFX_depth_show	{ pass P0 { VertexShader = vs_main_postFX_compiled; PixelShader = compile ps_3_0 ps_main_postFX_depth_show(); } }
+
+// ---------------------------------------------------------------------------------------
 // Crepuscular rays. Light does not actually scatter anywhere here: what is drawn is the sky
 // smeared outward from the sun along the direction it would have come from, so wherever
 // something stands between the camera and the sky near the sun, the smear stops and a shaft

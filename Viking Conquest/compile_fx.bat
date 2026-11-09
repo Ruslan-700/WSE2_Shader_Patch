@@ -14,5 +14,13 @@ pushd "%~dp0"
 "%~dp0..\fxc.exe" /D PS_2_X=ps_2_a /T fx_2_0 /Fo mb_wse2_2a.fxo mbsrc.fx
 "%~dp0..\fxc.exe" /D PS_2_X=ps_2_b /T fx_2_0 /Fo mb_wse2_2b.fxo mbsrc.fx
 "%~dp0..\fxc.exe" /D SHADER_MODEL_3 /T fx_2_0 /Fo mb_wse2_3_0.fxo mbsrc.fx
+rem The depth pre-pass for this module. One build, shader model 2 throughout, because every
+rem shader in it writes a distance and nothing else, and no partial precision either - a depth
+rem is the one thing in this repository that must not be computed in half.
+rem
+rem It carries this module's own wind, copied out of mbsrc.fx above, because the pre-pass has to
+rem put a plant where the frame puts it. The two have to be touched together: change a wind
+rem expression in mbsrc.fx and the silhouette written here stops matching the plant drawn there.
+"%~dp0..\fxc.exe" /T fx_2_0 /Fo earlyz_wse2.fxo earlyz_wse2.fx
 popd
 pause

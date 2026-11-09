@@ -237,6 +237,13 @@ sampler NormalSampler : register(s2) = sampler_state {
 // the colour exactly as it was.
 float4 vFogColor = {0.0f, 0.0f, 0.0f, 0.0f};
 
+// The threshold each kind of foliage cuts itself out at - flora in x, grass in y. The
+// values are the module's own literals, so the frame is unchanged; what the parameter is
+// for is to let the engine ask which techniques cut themselves out, which is what the
+// depth pre-pass needs to know before it may write a leaf into the depth texture. The
+// engine never writes to it.
+float2 vWse2FoliageClip = {0.05f, 0.1f};
+
 float fFogDensity = 0.05f;
     
     float reflection_factor;
@@ -6825,7 +6832,7 @@ PS_OUTPUT ps_flora(VS_OUTPUT_FLORA In, uniform const int PcfMode)
 { 
 	PS_OUTPUT Output;
 	half4 tex_col = tex2D(MeshTextureSampler, In.Tex0);
-	clip(tex_col.a - 0.05h);
+	clip(tex_col.a - vWse2FoliageClip.x);
 	
 	INPUT_TEX_GAMMA(tex_col.rgb);
 
@@ -6877,7 +6884,7 @@ PS_OUTPUT ps_flora_no_shadow(VS_OUTPUT_FLORA_NO_SHADOW In)
 { 
 	PS_OUTPUT Output;
 	half4 tex_col = tex2D(MeshTextureSampler, In.Tex0);
-	clip(tex_col.a - 0.05f);
+	clip(tex_col.a - vWse2FoliageClip.x);
 	
 	INPUT_TEX_GAMMA(tex_col.rgb);
 
@@ -6967,7 +6974,7 @@ PS_OUTPUT ps_grass(VS_OUTPUT_FLORA In, uniform const int PcfMode)
 	half4 tex_col = tex2D(GrassTextureSampler, In.Tex0);
 	
 	//    clip(tex_col.a - 0.05f);
-	clip(tex_col.a - 0.1h);
+	clip(tex_col.a - vWse2FoliageClip.y);
 	
 	INPUT_TEX_GAMMA(tex_col.rgb);
 
@@ -7050,7 +7057,7 @@ PS_OUTPUT ps_grass_no_shadow(VS_OUTPUT_FLORA_NO_SHADOW In)
 	PS_OUTPUT Output;
 	half4 tex_col = tex2D(MeshTextureSampler, In.Tex0);
 	
-	clip(tex_col.a - 0.1f);
+	clip(tex_col.a - vWse2FoliageClip.y);
 	
 	INPUT_TEX_GAMMA(tex_col.rgb);
 

@@ -33,10 +33,30 @@ float4x4 matWorldArray[32];
 float far_clip;
 float alpha_ref;
 
-// The wind, and only the wind, needs these - they are not in the stock effect at all. An
-// engine that does not know them leaves vWse2FloraWind at zero, and zero is no wind, so
-// this file still behaves as the stock one did.
+// The mesh transform, the eye, and the distance at which the module stops drawing its
+// detail. None of these is about the wind: they are here for a twin that has to DROP a
+// surface, because the frame drops it.
+//
+// The case is the billboard card of a tree. Its own vertex shader in mbsrc.fx throws the
+// card behind the camera inside flora_detail_clip - the real tree is drawn there instead -
+// and a depth pass that does not know this writes a flat still card straight through the
+// swaying crown. Everything that reads the depth then takes the pixels of a moving leaf for
+// the distance behind it: pale leaves that do not move, and no foliage key turns them off,
+// because the card never needed the foliage exception to be in this pass at all.
+//
+// The threshold is copied from mbsrc.fx and fx_configuration.h and has to stay equal to it.
 float4x4 matWorld;
+float4 vCameraPos;
+float flora_detail = 40.0f;
+
+#define FLORA_DETAIL_FADE_MUL	(3.0f / 4.0f)
+#define flora_detail_fade		(flora_detail * FLORA_DETAIL_FADE_MUL)
+#define flora_detail_fade_inv	(flora_detail - flora_detail_fade)
+#define flora_detail_clip		(max(0, flora_detail_fade - 20.0f))
+
+// The wind needs these - they are not in the stock effect at all. An engine that does not
+// know them leaves vWse2FloraWind at zero, and zero is no wind, so this file still behaves
+// as the stock one did.
 float time_var;
 float4 vWse2FloraWind = {0.0f, 0.0f, 0.0f, 0.0f};
 // Which way the weather is going, as a unit vector on the ground. Copied from mbsrc.fx along
@@ -223,6 +243,51 @@ VS_OUTPUT_EARLYZ vs_earlyz_skinned(float4 vPosition : POSITION, float2 tc : TEXC
 	return Out;
 }
 
+// The billboard card of a tree, and the whole of why the frame may not be drawing it.
+//
+// Two things hide that card as the eye comes closer, and the first version of this knew only
+// one of them. The hard one: vs_main_bump_billboards throws the card behind the near plane
+// inside flora_detail_clip, because the real tree is drawn there instead. The quiet one, and
+// the one that reaches further: BOTH billboard shaders fade the card out by distance,
+//
+//     alpha_val = saturate(0.5 + (dist - flora_detail_fade) / flora_detail_fade_inv)
+//
+// and multiply the vertex colour alpha by it. At the shipped detail distance that is zero
+// inside twenty five metres, where the hard clip only reaches ten - so between the two the
+// card is drawn in the frame and invisible, while this pass wrote it solid. The depth then
+// holds a flat still card through a swaying crown, which is what pale, motionless leaves are.
+//
+// So the test here is the fade, not the clip: where the card contributes nothing to the
+// frame it contributes nothing here either. It covers the hard clip as well, that distance
+// being the shorter of the two, and it serves both billboard records - the flora one has its
+// clip commented out and only the fade, which is exactly the case the clip alone missed.
+//
+// Thrown away the same way the frame throws it, behind the near plane, rather than by clip():
+// the frame drops the whole card, so the two have to agree about the card and not about
+// pixels. The constants are the module's own and have to stay equal to them.
+VS_OUTPUT_EARLYZ vs_earlyz_billboard(float4 vPosition : POSITION, float2 tc : TEXCOORD0)
+{
+	VS_OUTPUT_EARLYZ Out;
+
+	float4 vWorldPos = (float4)mul(matWorld, vPosition);
+	float3 view_vec = (vCameraPos.xyz - vWorldPos.xyz);
+	float dist_to_vertex = length(view_vec);
+	float alpha_val = saturate(0.5f + ((dist_to_vertex - flora_detail_fade) / flora_detail_fade_inv));
+
+	if (alpha_val <= 0.0f)
+	{
+		Out.Pos = float4(0, 0, -1, 1);
+	}
+	else
+	{
+		Out.Pos = mul(matWorldViewProj, vPosition);
+	}
+
+	Out.Depth = Out.Pos.z / far_clip;
+	Out.Tex0 = tc;
+	return Out;
+}
+
 float4 ps_earlyz_solid(VS_OUTPUT_EARLYZ In) : COLOR
 {
 	return In.Depth;
@@ -252,6 +317,11 @@ EARLYZ_TECHNIQUE(earlyz_normal_alphatested_shader,            vs_earlyz,        
 EARLYZ_TECHNIQUE(earlyz_normal_alphatested_shader_Instanced,  vs_earlyz_instanced, ps_earlyz_alphatested)
 EARLYZ_TECHNIQUE(earlyz_skinned_solid_shader,                 vs_earlyz_skinned,   ps_earlyz_solid)
 EARLYZ_TECHNIQUE(earlyz_skinned_alphatested_shader,           vs_earlyz_skinned,   ps_earlyz_alphatested)
+
+// Named after the records rather than after the job, because that is how the engine finds a
+// twin. Both billboard records get it: the fade above is what hides either of them.
+EARLYZ_TECHNIQUE(earlyz_tree_billboards_dot3_alpha,           vs_earlyz_billboard, ps_earlyz_alphatested)
+EARLYZ_TECHNIQUE(earlyz_tree_billboards_flora,                vs_earlyz_billboard, ps_earlyz_alphatested)
 
 // The one addition, under a name of its own so that an engine which knows nothing of it
 // simply does not find it and keeps using the alphatested technique above.
