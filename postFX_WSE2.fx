@@ -506,8 +506,16 @@ technique postFX_ssao_show	{ pass P0 { VertexShader = vs_main_postFX_compiled; P
 // whatever stands in the depth is drawn, and whether it sways with the plant or stands
 // still is then a matter of looking rather than of inference.
 //
-// Near is bright. The scale is arbitrary and generous on purpose - a crown twenty metres
-// off has to be clearly brighter than the sky behind it at any far clip the scene uses.
+// LOGARITHMIC in distance, and that is not a refinement. The first version scaled depth by
+// twenty, which puts everything past a fiftieth of the far clip at black - fifty metres on a
+// kilometre - so the whole horizon came out indistinguishable from the sky, and a question
+// about whether the distant trees are in the depth could not be asked of it at all. A view
+// that cannot see past a courtyard is not a view of the depth.
+//
+// A decade of distance is now a fixed step of brightness: a metre is dark, ten metres a
+// quarter, a hundred two thirds, the far clip white. Near is DARK and the sky is white, which
+// is the other way round from before and is the way round that lets a crown be read against
+// the sky it stands in front of.
 float4 ps_main_postFX_depth_show(float2 texCoord: TEXCOORD0) : COLOR
 {
 	// Stage zero, because the stage IS the sampler: renderPostFxNode sets the texture of
@@ -517,7 +525,12 @@ float4 ps_main_postFX_depth_show(float2 texCoord: TEXCOORD0) : COLOR
 	// mistaken for one.
 	float depth = tex2D(postFX_sampler0, texCoord).r;
 
-	return float4(saturate(1.0f - depth * 20.0f).xxx, 1.0f);
+	// The stored quantity is the fraction of the way to the far clip, so this is metres over
+	// a far clip the shader does not know; a thousand is the right order for every scene and
+	// the only thing it changes is where the curve sits.
+	float metres = depth * 1000.0f;
+
+	return float4(saturate(log2(1.0f + metres) / log2(1.0f + 1000.0f)).xxx, 1.0f);
 }
 
 technique postFX_depth_show	{ pass P0 { VertexShader = vs_main_postFX_compiled; PixelShader = compile ps_3_0 ps_main_postFX_depth_show(); } }
