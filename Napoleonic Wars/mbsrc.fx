@@ -65,6 +65,47 @@
 	#define STANDART_WORLD_NORMAL(In, use_bumpmap)	half3(0.0h, 0.0h, 1.0h)
 #endif
 
+// How far the alpha must move across one pixel before this counts as the edge of a cut-out
+// rather than as a gradient somebody painted. A leaf against the sky steps by half or more;
+// a soft fade drawn over tens of pixels moves by hundredths. Without this floor a flat area
+// of middling alpha has no gradient at all and the rescaling sends it to one - which is how
+// a module that leans on alpha to coverage for soft transparency gets its black squares back.
+#define SHARPEN_MIN_GRADIENT 0.25f
+
+#if defined (SHADER_MODEL_3)
+#define SHARPEN_ALPHA_TEST(a) { float alpha_gradient = fwidth(a); if (fAlphaTestSharpen > 0.0f && alpha_gradient > SHARPEN_MIN_GRADIENT) (a) = saturate(((a) - fAlphaTestSharpen) / alpha_gradient + 0.5f); }
+
+// How much of this pixel the cut-out covers. Where the alpha is FLAT the gradient is nothing,
+// the division runs away and the answer saturates to a whole pixel or to none - the opposite
+// of the floor above, and deliberate: it is what keeps the inside of a leaf solid whatever
+// alpha its texture holds there, so that only the band where the alpha actually crosses the
+// threshold comes back partial.
+float foliage_coverage(float alpha, float threshold)
+{
+	return saturate((alpha - threshold) / max(fwidth(alpha), 0.0001f) + 0.5f);
+}
+
+// The clip stays exactly where it was and the coverage only softens pixels that were going to
+// be drawn anyway. Then the colour is divided by its own alpha: these textures are DXT1, a
+// transparent texel returns RGB (0,0,0) by definition, so filtering near an edge returns the
+// leaf already multiplied by its coverage - drawn whole that is a dark leaf edge, drawn at a
+// partial coverage it is black laid over the background. Floored at a fifth, and that floor is
+// NOT a guard against dividing by zero: it bounds how far we are willing to assume a dark texel
+// is dark because filtering mixed the format's black into it rather than because it was painted
+// that way.
+#define FOLIAGE_CUTOUT(c, t) clip((c).a - (t)); float foliage_cover = foliage_coverage((c).a, t); (c).rgb /= lerp(1.0f, max((c).a, 0.2f), fUnpremultiply);
+#define FOLIAGE_COVERAGE_OUT(a) if (bAlphaCoverage) (a) = foliage_cover;
+#else
+#define SHARPEN_ALPHA_TEST(a)
+// Shader model 2 keeps the clip it has always had, to the instruction, so the two builds stay
+// byte for byte the same where nothing else changed.
+#define FOLIAGE_CUTOUT(c, t) clip((c).a - (t));
+#define FOLIAGE_COVERAGE_OUT(a)
+#endif
+
+// How much brighter a highlight gets at a grazing angle.
+#define SPECULAR_FRESNEL_MAX		3.0f
+
 #define PCF_NONE					0
 #define PCF_DEFAULT				1
 #define PCF_NVIDIA				2
@@ -313,6 +354,22 @@ float fSkyCubeTransition = 0.0f;
 // all and read as painted cloth.
 //
 // Off by default, so an engine that does not set it leaves the highlights alone.
+// Lets the hemisphere lean toward the sky instead of along the surface, and tints it: the
+// band of air at the horizon takes the fog's hue, and the sky is brightest around the sun.
+// Off by default, and off is retail behaviour exactly - including retail's own bug, which
+// this is also the fix for.
+bool bDirectionalAmbient = false;
+// Off by default, so an engine that does not set it leaves the highlights alone.
+bool bSpecularFresnel = false;
+// How far below the cut-out threshold the alpha is rescaled, so that the edge a test
+// produces is one pixel wide instead of a staircase. Zero leaves the test alone, and it
+// only does anything where alpha to coverage is running.
+float fAlphaTestSharpen = 0.0f;
+// How much of the filtering's own multiplication to undo on a cut-out texel. Zero is what
+// this did before the key existed.
+float fUnpremultiply = 0.0f;
+// Whether the cut-out writes its coverage instead of a flat alpha.
+bool bAlphaCoverage = false;
 bool bSkyLightSpecular = false;
 // The sky highlight on its own, everything else black. A term this soft does not read
 // against a lit scene.
@@ -906,7 +963,7 @@ float3 get_sky_cube_shape(float3 worldNormal)
 }
 #endif
 
-half3 get_ambientTerm( uint ambientTermType, half3 normal, half3 DirToSky, half sun_amount, half3 worldNormal )
+half3 get_ambientTerm( uint ambientTermType, half3 normal, half3 DirToSky, half sun_amount, half3 DirToSun, half3 worldNormal )
 {
 	half3 ambientTerm;
 	if(ambientTermType == 0)	//constant
@@ -920,6 +977,25 @@ half3 get_ambientTerm( uint ambientTermType, half3 normal, half3 DirToSky, half 
 		half lerpFactor = (dot(normal, DirToSky) + 1.0h) * 0.5h;
 		
 		ambientTerm = lerp( g_vGroundColorTEMP, vAmbientColor.rgb, lerpFactor);
+#if defined (SHADER_MODEL_3)
+		if (bDirectionalAmbient)
+		{
+			// A surface facing the horizon sees neither the zenith nor the ground but the band of
+			// air between them, whose colour the fog already describes. Taken as a HUE and applied
+			// as a tint, never as a level: the fog colour is an absolute radiance and indoors the
+			// ambient is a hundredth of it, so blending toward it would put daylight on a cellar
+			// wall. Normalised by its own brightness, so this can only shift the colour.
+			half3 fogHue = vFogColor.rgb / (dot(vFogColor.rgb, 0.3333h) + 0.001h);
+			ambientTerm *= lerp(1.0h, fogHue, 1.0h - abs(dot(normal, DirToSky)));
+
+			// And the sky is brightest around the sun. Scattered light, not the sun itself, so it
+			// is NOT multiplied by the shadow term - a wall in shadow still faces that part of the
+			// sky. Wide and weak on purpose: it is meant to tint a face, not to light it.
+			half sunLobe = saturate(dot(normal, DirToSun));
+			ambientTerm += vSunColor.rgb * (0.15h * sunLobe * sunLobe);
+		}
+#endif
+
 #if defined (SHADER_MODEL_3)
 		// The sky's own direction, where the engine baked it. This MULTIPLIES rather than
 		// replaces: the hemisphere follows the normal map while this is a smooth function of
@@ -2620,6 +2696,7 @@ PS_OUTPUT ps_main(VS_OUTPUT In, uniform const int PcfMode)
 	// gamma correct
 	OUTPUT_GAMMA(Output.RGBColor.rgb);
 	
+	SHARPEN_ALPHA_TEST(Output.RGBColor.a);
 	APPLY_FOG(Output.RGBColor.rgb, In.Fog);
 	return Output;
 }
@@ -4154,7 +4231,14 @@ VS_OUTPUT_STANDART vs_main_standart (uniform const int PcfMode, uniform const bo
 
 		Out.SunLightDir.xyz = normalize(mul(TBNMatrix, -vSunDir));
 		//Out.SkyLightDir.xyz = mul(TBNMatrix, -vSkyLightDir);
+		// The axis retail never finished: the real line sat commented out beside this
+		// one, with its author's own question mark against it. Off, and under shader
+		// model 2, this is retail to the bit.
+#if defined (SHADER_MODEL_3)
+		Out.SkyLightDir.xyz = bDirectionalAmbient ? mul(TBNMatrix, -vSkyLightDir) : mul(TBNMatrix, half3(0,0,1));
+#else
 		Out.SkyLightDir.xyz = mul(TBNMatrix, half3(0,0,1)); //STR_TEMP!?
+#endif
 #if defined (SHADER_MODEL_3)
 		// The world normal, split across the three spare components.
 		Out.SunLightDir.w = vWorldN.x;
@@ -4427,7 +4511,14 @@ VS_OUTPUT_STANDART vs_main_standart_Instanced (uniform const int PcfMode, unifor
 
 		Out.SunLightDir.xyz = normalize(mul(TBNMatrix, -vSunDir));
 		//Out.SkyLightDir.xyz = mul(TBNMatrix, -vSkyLightDir);
+		// The axis retail never finished: the real line sat commented out beside this
+		// one, with its author's own question mark against it. Off, and under shader
+		// model 2, this is retail to the bit.
+#if defined (SHADER_MODEL_3)
+		Out.SkyLightDir.xyz = bDirectionalAmbient ? mul(TBNMatrix, -vSkyLightDir) : mul(TBNMatrix, half3(0,0,1));
+#else
 		Out.SkyLightDir.xyz = mul(TBNMatrix, half3(0,0,1)); //STR_TEMP!?
+#endif
 #if defined (SHADER_MODEL_3)
 		// The world normal, split across the three spare components.
 		Out.SunLightDir.w = vWorldN.x;
@@ -4612,7 +4703,7 @@ PS_OUTPUT ps_main_standart ( VS_OUTPUT_STANDART In, uniform const int PcfMode,
 	//define ambient term:
 	const uint ambientTermType = ( terrain_color_ambient && (ps2x || !use_specularfactor) ) ? 1 : 0;
 	const half3 DirToSky = use_bumpmap ? In.SkyLightDir : half3(0.0h, 0.0h, 1.0h);
-	half3 total_light = get_ambientTerm(ambientTermType, normal, DirToSky, sun_amount, STANDART_WORLD_NORMAL(In, use_bumpmap));
+	half3 total_light = get_ambientTerm(ambientTermType, normal, DirToSky, sun_amount, ((use_bumpmap) ? In.SunLightDir.xyz : -vSunDir), STANDART_WORLD_NORMAL(In, use_bumpmap));
 	
 	
 	half3 aniso_specular;
@@ -4726,6 +4817,20 @@ PS_OUTPUT ps_main_standart ( VS_OUTPUT_STANDART In, uniform const int PcfMode,
 			specColor *= tex_col.a;
 		}
     
+#if defined (SHADER_MODEL_3)
+		// Schlick's approximation, and the fifth power is the whole shape of it. Taken against
+		// the normal rather than the half vector: one dot product for the pixel instead of one
+		// per light, it applies to the point lights below for free, and at this strength the
+		// difference between the two is not visible. Folded into specColor before either light
+		// uses it, so there is one of these per pixel however many lights the surface catches.
+		if (bSpecularFresnel)
+		{
+			float grazing = 1.0f - saturate(dot(normalize(In.ViewDir.xyz), normal));
+
+			specColor *= lerp(1.0f, SPECULAR_FRESNEL_MAX, pow(grazing, 5.0f));
+		}
+#endif
+
 		half4 sun_specColor = specColor * sum_ammount_color_mul;
     
 		//sun specular
@@ -4884,7 +4989,7 @@ PS_OUTPUT ps_main_standart_old_good( VS_OUTPUT_STANDART In, uniform const int Pc
 	
 	//define ambient term:
 	const half3 DirToSky = In.SkyLightDir;
-	half3 total_light = get_ambientTerm(1, normal, DirToSky, sun_amount, STANDART_WORLD_NORMAL(In, true));
+	half3 total_light = get_ambientTerm(1, normal, DirToSky, sun_amount, In.SunLightDir.xyz, STANDART_WORLD_NORMAL(In, true));
 	
 	half4 specColor = vSunColor * (vSpecularColor*0.1);
 	if(use_specularmap) {
@@ -4933,6 +5038,7 @@ PS_OUTPUT ps_main_standart_old_good( VS_OUTPUT_STANDART In, uniform const int Pc
 	OUTPUT_GAMMA(Output.RGBColor.rgb);	
 	Output.RGBColor.a = In.VertexColor.a * tex_col.a;
 
+	SHARPEN_ALPHA_TEST(Output.RGBColor.a);
 	APPLY_FOG(Output.RGBColor.rgb, In.Fog);
 #if defined (SHADER_MODEL_3)
 	// Mid grey is a multiplier of one, so this frame shows the DIFFERENCE the cube
@@ -7455,7 +7561,7 @@ PS_OUTPUT ps_flora(VS_OUTPUT_FLORA In, uniform const int PcfMode)
 { 
 	PS_OUTPUT Output;
 	half4 tex_col = tex2D(MeshTextureSampler, In.Tex0);
-	clip(tex_col.a - vWse2FoliageClip.x);
+	FOLIAGE_CUTOUT(tex_col, vWse2FoliageClip.x)
 	
 	INPUT_TEX_GAMMA(tex_col.rgb);
 
@@ -7473,6 +7579,8 @@ PS_OUTPUT ps_flora(VS_OUTPUT_FLORA In, uniform const int PcfMode)
 	OUTPUT_GAMMA(Output.RGBColor.rgb);
 	
 	APPLY_FOG(Output.RGBColor.rgb, In.Fog);
+	FOLIAGE_COVERAGE_OUT(Output.RGBColor.a);
+
 	return Output;
 }
 
@@ -7507,7 +7615,7 @@ PS_OUTPUT ps_flora_no_shadow(VS_OUTPUT_FLORA_NO_SHADOW In)
 { 
 	PS_OUTPUT Output;
 	half4 tex_col = tex2D(MeshTextureSampler, In.Tex0);
-	clip(tex_col.a - vWse2FoliageClip.x);
+	FOLIAGE_CUTOUT(tex_col, vWse2FoliageClip.x)
 	
 	INPUT_TEX_GAMMA(tex_col.rgb);
 
@@ -7515,6 +7623,8 @@ PS_OUTPUT ps_flora_no_shadow(VS_OUTPUT_FLORA_NO_SHADOW In)
 	OUTPUT_GAMMA(Output.RGBColor.rgb);
 	
 	APPLY_FOG(Output.RGBColor.rgb, In.Fog);
+	FOLIAGE_COVERAGE_OUT(Output.RGBColor.a);
+
 	return Output;
 }
 
@@ -7597,7 +7707,7 @@ PS_OUTPUT ps_grass(VS_OUTPUT_FLORA In, uniform const int PcfMode)
 	half4 tex_col = tex2D(GrassTextureSampler, In.Tex0);
 	
 	//    clip(tex_col.a - 0.05f);
-	clip(tex_col.a - vWse2FoliageClip.y);
+	FOLIAGE_CUTOUT(tex_col, vWse2FoliageClip.y)
 	
 	INPUT_TEX_GAMMA(tex_col.rgb);
 
@@ -7616,6 +7726,8 @@ PS_OUTPUT ps_grass(VS_OUTPUT_FLORA In, uniform const int PcfMode)
 	OUTPUT_GAMMA(Output.RGBColor.rgb);
 	
 	APPLY_FOG(Output.RGBColor.rgb, In.Fog);
+	FOLIAGE_COVERAGE_OUT(Output.RGBColor.a);
+
 	return Output;
 }
 
@@ -7680,13 +7792,15 @@ PS_OUTPUT ps_grass_no_shadow(VS_OUTPUT_FLORA_NO_SHADOW In)
 	PS_OUTPUT Output;
 	half4 tex_col = tex2D(MeshTextureSampler, In.Tex0);
 	
-	clip(tex_col.a - vWse2FoliageClip.y);
+	FOLIAGE_CUTOUT(tex_col, vWse2FoliageClip.y)
 	
 	INPUT_TEX_GAMMA(tex_col.rgb);
 
 	Output.RGBColor = tex_col * In.Color;
 	OUTPUT_GAMMA(Output.RGBColor.rgb);
 	APPLY_FOG(Output.RGBColor.rgb, In.Fog);
+	FOLIAGE_COVERAGE_OUT(Output.RGBColor.a);
+
 	return Output;
 }
 
