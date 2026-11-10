@@ -2366,7 +2366,14 @@ struct VS_OUTPUT_WATER
 	half4 LightDir_Alpha	: TEXCOORD3;//light direction for bump
 	half4 LightDif		: TEXCOORD4;//light diffuse for bump
 	half4 projCoord 	: TEXCOORD5;
+#if defined (SHADER_MODEL_3)
+	// x is the depth, and yzw are the sun's shadow map coordinates riding in the
+	// three components it was never using - the glint asks whether the sun reaches
+	// this water, and this structure has no register to spare for the question.
+	float4 Depth    	: TEXCOORD6;
+#else
 	half  Depth    	: TEXCOORD6; 
+#endif
   
   float  Fog          : FOG;
 #if defined (SHADER_MODEL_3)
@@ -2466,12 +2473,24 @@ VS_OUTPUT_WATER vs_main_water(uniform const bool mud_factor, float4 vPosition : 
 		Out.projCoord.xy = (half2(Out.Pos.x, -Out.Pos.y)+Out.Pos.w)/2;
 		Out.projCoord.xy += (vDepthRT_HalfPixel_ViewportSizeInv.xy * Out.Pos.w);
 		Out.projCoord.zw = Out.Pos.zw;
-		Out.Depth = Out.Pos.z * far_clip_Inv;
+		Out.Depth.x = Out.Pos.z * far_clip_Inv;
 	}
 	
+#if defined (SHADER_MODEL_3)
+	// Where this piece of water sits in the sun's own view, so the pixel shader can ask
+	// whether anything stands between it and the sun. Outside the branch above, unlike the
+	// depth it shares a register with: that one serves the depth effects and this one serves
+	// the glint, which is drawn whether those are on or not.
+	//
+	// No division by w, because the sun projects orthographically and the fourth component
+	// is always one - which is also why three components are enough.
+	Out.Depth.yzw = mul(matSunViewProj, vPosition).xyz;
+#endif
+
 	return Out;
 }
-PS_OUTPUT ps_main_water( VS_OUTPUT_WATER In, uniform const bool use_high, uniform const bool apply_depth, uniform const bool mud_factor )
+PS_OUTPUT ps_main_water( VS_OUTPUT_WATER In, uniform const bool use_high, uniform const bool apply_depth, uniform const bool mud_factor,
+						uniform const int PcfMode = PCF_NONE )
 { 
 	PS_OUTPUT Output;
 	
@@ -2608,17 +2627,17 @@ PS_OUTPUT ps_main_water( VS_OUTPUT_WATER In, uniform const bool use_high, unifor
 		half depth = tex2Dproj(DepthTextureSampler, In.projCoord).r;
 	
 		half alpha_factor;
-		if((depth+0.0005) < In.Depth) {
+		if((depth+0.0005) < In.Depth.x) {
 			alpha_factor = 1;
 		}else {
-			alpha_factor = saturate(/*max(0, */(depth - In.Depth) * 2048);
+			alpha_factor = saturate(/*max(0, */(depth - In.Depth.x) * 2048);
 		}
 		
 		Output.RGBColor.w *= alpha_factor;
 		
 		
 		//add some alpha to deep areas?
-		Output.RGBColor.w += saturate((depth - In.Depth) * 32);
+		Output.RGBColor.w += saturate((depth - In.Depth.x) * 32);
 		
 		
 		static const bool use_refraction = true;
@@ -2644,7 +2663,7 @@ PS_OUTPUT ps_main_water( VS_OUTPUT_WATER In, uniform const bool use_high, unifor
 			// This is the half of "under the water is darker" that the alpha above cannot do:
 			// alpha mixes toward one water colour, while absorption takes the colours apart, so
 			// two metres of clear water eat more red than blue and the bottom turns.
-			float water_thickness = (depth - In.Depth) / far_clip_Inv;
+			float water_thickness = (depth - In.Depth.x) / far_clip_Inv;
 			refraction.rgb *= exp(-max(water_thickness, 0.0f) * vWse2WaterAbsorb.rgb);
 #endif
 			Output.RGBColor.rgb = lerp(Output.RGBColor.rgb, refraction.rgb, /*0.145f * fog_fresnel_factor*/ saturate(1.0h - Output.RGBColor.w) * 0.55h);
@@ -2674,7 +2693,7 @@ PS_OUTPUT ps_main_water( VS_OUTPUT_WATER In, uniform const bool use_high, unifor
 			// along the VIEW RAY, so lying the camera down crosses more of it for the same depth.
 			// Without the cosine the band widens and slides as the camera moves.
 			float view_up = saturate(normalize(In.ViewOffset.xyz).z);
-			float wet = saturate((depth - In.Depth - In.Tex0.z) * view_up * vWse2Foam.x);
+			float wet = saturate((depth - In.Depth.x - In.Tex0.z) * view_up * vWse2Foam.x);
 			float surf = wet * (1.0f - wet) * 4.0f;
 
 			// How much surf this stretch is allowed at all, measured by the engine when it built
@@ -2733,17 +2752,29 @@ PS_OUTPUT ps_main_water( VS_OUTPUT_WATER In, uniform const bool use_high, unifor
 	// wrongly. It needs no night or indoor case either - In.LightDif carries the sun's colour,
 	// which the engine makes black indoors and dark at night, so the term puts itself out.
 	//
-	// NOT shadowed here, unlike Native: ps_main_water there takes a PcfMode and this one does
-	// not, and giving it one would need shadow variants of the watermap techniques, which live
-	// in the module's own shader records.
 	if (bWaterSunGlint)
 	{
 		// The exact direction, not the one interpolated from the vertices - see ViewOffset.
 		float3 exact_view = normalize(In.ViewOffset.xyz);
 		float3 half_vector = normalize(In.LightDir_Alpha.xyz + exact_view);
 
+		// And whether the sun is reaching this water at all. Nothing here ever asked - the
+		// sun arrives only as In.LightDif, which is its colour with no shadow term - so a lake
+		// went on carrying the sun's path with a wall standing squarely in front of it.
+		//
+		// Only the glint is shadowed, not the water: what the surface mirrors is the sky, and a
+		// lake in the shade of a wall still mirrors it. The sun is the one thing on this
+		// surface that an occluder can take away.
+		//
+		// The texel position is worked out here rather than interpolated, for the reason
+		// STANDART_SHADOW_TEXEL_POS gives: a uniform scale commutes with interpolation.
+		float sun_amount = 1.0f;
+
+		if (PcfMode != PCF_NONE)
+			sun_amount = GetSunAmount(PcfMode, In.Depth.yzw, In.Depth.yz * fShadowMapSize);
+
 		float3 glint = In.LightDif.rgb
-			* (pow(saturate(dot(normal, half_vector)), WATER_GLINT_POWER) * fresnel);
+			* (pow(saturate(dot(normal, half_vector)), WATER_GLINT_POWER) * fresnel * sun_amount);
 
 		if (bWaterSunGlintDebug)
 		{
@@ -2801,6 +2832,77 @@ technique watermap_mud_high
 		PixelShader = compile PS_PROFILE_HIGH ps_main_water(true, true, true);
 	}
 }
+#if defined (SHADER_MODEL_3)
+// The shadowed counterparts, as Native has them. The engine picks these by name whenever
+// the context casts sun shadows, with no flag on the shader record and no engine change:
+// rglTechnique looks for _SHDW and _SHDWNVIDIA beside every technique and falls back to the
+// plain one when they are absent, which is what the shader model 2 build does.
+technique watermap_SHDW
+{
+	pass P0
+	{
+		VertexShader = compile VS_PROFILE vs_main_water(false);
+		PixelShader = compile PS_PROFILE ps_main_water(false, true, false, PCF_DEFAULT);
+	}
+}
+technique watermap_SHDWNVIDIA
+{
+	pass P0
+	{
+		VertexShader = compile VS_PROFILE vs_main_water(false);
+		PixelShader = compile PS_PROFILE_EXT ps_main_water(false, true, false, PCF_NVIDIA);
+	}
+}
+technique watermap_high_SHDW
+{
+	pass P0
+	{
+		VertexShader = compile VS_PROFILE vs_main_water(false);
+		PixelShader = compile PS_PROFILE_HIGH ps_main_water(true, true, false, PCF_DEFAULT);
+	}
+}
+technique watermap_high_SHDWNVIDIA
+{
+	pass P0
+	{
+		VertexShader = compile VS_PROFILE vs_main_water(false);
+		PixelShader = compile PS_PROFILE_EXT ps_main_water(true, true, false, PCF_NVIDIA);
+	}
+}
+technique watermap_mud_SHDW
+{
+	pass P0
+	{
+		VertexShader = compile VS_PROFILE vs_main_water(true);
+		PixelShader = compile PS_PROFILE ps_main_water(false, true, true, PCF_DEFAULT);
+	}
+}
+technique watermap_mud_SHDWNVIDIA
+{
+	pass P0
+	{
+		VertexShader = compile VS_PROFILE vs_main_water(true);
+		PixelShader = compile PS_PROFILE_EXT ps_main_water(false, true, true, PCF_NVIDIA);
+	}
+}
+technique watermap_mud_high_SHDW
+{
+	pass P0
+	{
+		VertexShader = compile VS_PROFILE vs_main_water(true);
+		PixelShader = compile PS_PROFILE_HIGH ps_main_water(true, true, true, PCF_DEFAULT);
+	}
+}
+technique watermap_mud_high_SHDWNVIDIA
+{
+	pass P0
+	{
+		VertexShader = compile VS_PROFILE vs_main_water(true);
+		PixelShader = compile PS_PROFILE_EXT ps_main_water(true, true, true, PCF_NVIDIA);
+	}
+}
+#endif
+
 /*technique watermap_for_objects
 {
 	pass P0

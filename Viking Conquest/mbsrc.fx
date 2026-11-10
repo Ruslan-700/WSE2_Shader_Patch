@@ -172,6 +172,22 @@ static const float WATER_RAIN_SPEED = 0.35f;
 	#define CLAMP_COLOR_OUTPUT(c)
 #endif
 
+// The point light sum is the one COLOR output that wants more than [0,1], and the ceiling
+// is not a guess: ps_main_standart already lets total_light reach 2.0 indoors
+// (min(total_light.rgb, 2.0f)), so clamping the interpolator to 1 made it the narrower of
+// the two and threw away half the range the pixel shader was prepared to use. It showed up
+// as the lamp limit doing nothing - a hall where four torches already reach 1.0 cannot look
+// any different with eight, because lamps five to eight land above the ceiling.
+//
+// Still a ceiling, and deliberately so: attenuation is 1/d^2 with nothing bounding it as
+// the distance goes to zero, so without a cap a surface touching a flame goes white. 2.0
+// bounds it at exactly what the pixel shader will pass through anyway.
+#if defined (SHADER_MODEL_3)
+	#define CLAMP_VERTEX_LIGHTING(c)	(c) = min(c, 2.0f)
+#else
+	#define CLAMP_VERTEX_LIGHTING(c)
+#endif
+
 // Shader model 3 has no fixed function fog stage, so the blend is done here, last.
 #if defined (SHADER_MODEL_3)
 	#define APPLY_FOG(col_rgb, fog)	(col_rgb) = lerp(vFogColor.rgb, (col_rgb), apply_fog_tint(saturate(lerp(1.0f, (fog), vFogColor.a))))
@@ -947,6 +963,47 @@ float point_light_window(float LD, float rangeSqInv)
 	t = 1.0f - t * t;
 	return t * t;
 }
+
+// Which colour the lamp term in the bump techniques is multiplied by. vPointLightColor
+// is every lamp in the scene added together and then divided by its own brightest
+// channel - a hue and nothing else - which is all the baked channel could be paired
+// with, the baked vector not saying which lamp it came from. Once the engine picks the
+// strongest lamp per mesh, that lamp's own colour is the right one, flicker and all.
+//
+// Every term is uniform, so the choice is made once in the preshader, not per pixel.
+#if defined (SHADER_MODEL_3)
+#define BUMP_POINT_LIGHT_COLOR	((bStaticMeshPointLights && iLightPointCount > 0) ? vLightDiffuse[iLightIndices[0]] : vPointLightColor)
+#else
+#define BUMP_POINT_LIGHT_COLOR	vPointLightColor
+#endif
+
+#if defined (SHADER_MODEL_3)
+// One interior lamp, worked out per pixel. The direction arrives in tangent space, so the
+// normal map takes part in it - which matters more here than anywhere else, because these
+// techniques have no sun and no vertex lighting, and a lamp is the only thing that lights
+// the surface at all. The distance is recomputed from the interpolated vector instead of
+// being interpolated itself, so the bright spot of a torch a metre from a wall stays inside
+// the triangle it belongs to rather than sliding to a corner of it.
+//
+// k has to be a literal: a pixel shader cannot address constants relatively, and
+// iLightIndices is read here. Every call site passes one, and HLSL inlines.
+//
+// iLightPointCount is how many slots the engine really filled. The unfilled ones are padded
+// with the last index of the pool, which is a real lamp once a scene holds ten of them, so
+// the slots above the count have to be dropped rather than read.
+float3 interior_lamp(const int k, const float3 vec_to_light, const float3 normal,
+					 const bool clamp_atten)
+{
+	const int light_index = iLightIndices[k];
+	float LD = dot(vec_to_light, vec_to_light);
+	float3 L = normalize(vec_to_light);
+	float atten = clamp_atten ? saturate(1.0f / LD) : (1.0f / LD);
+	atten *= point_light_window(LD, vLightRangeSqInv[light_index]);
+	return (k < iLightPointCount)
+		? saturate(dot(normal, L)) * vLightDiffuse[light_index].rgb * atten
+		: 0;
+}
+#endif
 
 float4 calculate_point_lights_diffuse(const float3 vWorldPos, const float3 vWorldN, const bool face_like_NdotL, const bool exclude_0) 
 {
@@ -2200,7 +2257,14 @@ struct VS_OUTPUT_WATER
 	float  Fog          : FOG;
 	
 	float4 projCoord 	: TEXCOORD5;
+#if defined (SHADER_MODEL_3)
+	// x is the depth, and yzw are the sun's shadow map coordinates riding in the
+	// three components it was never using - the glint asks whether the sun reaches
+	// this water, and this structure has no register to spare for the question.
+	float4 Depth    	: TEXCOORD6;
+#else
 	float  Depth    	: TEXCOORD6; 
+#endif
 	float2 ViewDir		: TEXCOORD7;
 #if defined (SHADER_MODEL_3)
 	// The way to the camera in tangent space, deliberately NOT normalised: CameraDir beside
@@ -2281,7 +2345,7 @@ VS_OUTPUT_WATER vs_main_water(float4 vPosition : POSITION, float3 vNormal : NORM
 		Out.projCoord.xy = (float2(Out.Pos.x, -Out.Pos.y)+Out.Pos.w)/2;
 		Out.projCoord.xy += (vDepthRT_HalfPixel_ViewportSizeInv.xy * Out.Pos.w);
 		Out.projCoord.zw = Out.Pos.zw;
-		Out.Depth = Out.Pos.z * far_clip_Inv;
+		Out.Depth.x = Out.Pos.z * far_clip_Inv;
 	}
 	
 	
@@ -2291,9 +2355,21 @@ VS_OUTPUT_WATER vs_main_water(float4 vPosition : POSITION, float3 vNormal : NORM
     // only return viewdir for parallax.
     Out.ViewDir = vViewDir.xy;
 	
+#if defined (SHADER_MODEL_3)
+	// Where this piece of water sits in the sun's own view, so the pixel shader can ask
+	// whether anything stands between it and the sun. Outside the branch above, unlike the
+	// depth it shares a register with: that one serves the depth effects and this one serves
+	// the glint, which is drawn whether those are on or not.
+	//
+	// No division by w, because the sun projects orthographically and the fourth component
+	// is always one - which is also why three components are enough.
+	Out.Depth.yzw = mul(matSunViewProj, vPosition).xyz;
+#endif
+
 	return Out;
 }
-PS_OUTPUT ps_main_water( VS_OUTPUT_WATER In, uniform const bool use_high, uniform const bool apply_depth, uniform const bool mud_factor )
+PS_OUTPUT ps_main_water( VS_OUTPUT_WATER In, uniform const bool use_high, uniform const bool apply_depth, uniform const bool mud_factor,
+						uniform const int PcfMode = PCF_NONE )
 { 
 	PS_OUTPUT Output;
 	
@@ -2430,17 +2506,17 @@ PS_OUTPUT ps_main_water( VS_OUTPUT_WATER In, uniform const bool use_high, unifor
 		float depth = tex2Dproj(DepthTextureSampler, In.projCoord).r;
 	
 		float alpha_factor;
-		if((depth+0.0005) < In.Depth) {
+		if((depth+0.0005) < In.Depth.x) {
 			alpha_factor = 1;
 		}else {
-			alpha_factor = saturate(/*max(0, */(depth - In.Depth) * 2048);
+			alpha_factor = saturate(/*max(0, */(depth - In.Depth.x) * 2048);
 		}
 		
 		Output.RGBColor.w *= alpha_factor;
 		
 		
 		//add some alpha to deep areas?
-		Output.RGBColor.w += saturate((depth - In.Depth) * 32);
+		Output.RGBColor.w += saturate((depth - In.Depth.x) * 32);
 		
 		
 		static const bool use_refraction = true;
@@ -2466,7 +2542,7 @@ PS_OUTPUT ps_main_water( VS_OUTPUT_WATER In, uniform const bool use_high, unifor
 			// This is the half of "under the water is darker" that the alpha above cannot do:
 			// alpha mixes toward one water colour, while absorption takes the colours apart, so
 			// two metres of clear water eat more red than blue and the bottom turns.
-			float water_thickness = (depth - In.Depth) / far_clip_Inv;
+			float water_thickness = (depth - In.Depth.x) / far_clip_Inv;
 			refraction.rgb *= exp(-max(water_thickness, 0.0f) * vWse2WaterAbsorb.rgb);
 #endif
 			Output.RGBColor.rgb = lerp(Output.RGBColor.rgb, refraction.rgb, /*0.145f * fog_fresnel_factor*/ saturate(1.0f - Output.RGBColor.w) * 0.55f);
@@ -2496,7 +2572,7 @@ PS_OUTPUT ps_main_water( VS_OUTPUT_WATER In, uniform const bool use_high, unifor
 			// along the VIEW RAY, so lying the camera down crosses more of it for the same depth.
 			// Without the cosine the band widens and slides as the camera moves.
 			float view_up = saturate(normalize(In.ViewOffset.xyz).z);
-			float wet = saturate((depth - In.Depth - In.Tex0.z) * view_up * vWse2Foam.x);
+			float wet = saturate((depth - In.Depth.x - In.Tex0.z) * view_up * vWse2Foam.x);
 			float surf = wet * (1.0f - wet) * 4.0f;
 
 			// How much surf this stretch is allowed at all, measured by the engine when it built
@@ -2555,17 +2631,29 @@ PS_OUTPUT ps_main_water( VS_OUTPUT_WATER In, uniform const bool use_high, unifor
 	// wrongly. It needs no night or indoor case either - In.LightDif carries the sun's colour,
 	// which the engine makes black indoors and dark at night, so the term puts itself out.
 	//
-	// NOT shadowed here, unlike Native: ps_main_water there takes a PcfMode and this one does
-	// not, and giving it one would need shadow variants of the watermap techniques, which live
-	// in the module's own shader records.
 	if (bWaterSunGlint)
 	{
 		// The exact direction, not the one interpolated from the vertices - see ViewOffset.
 		float3 exact_view = normalize(In.ViewOffset.xyz);
 		float3 half_vector = normalize(In.LightDir_Alpha.xyz + exact_view);
 
+		// And whether the sun is reaching this water at all. Nothing here ever asked - the
+		// sun arrives only as In.LightDif, which is its colour with no shadow term - so a lake
+		// went on carrying the sun's path with a wall standing squarely in front of it.
+		//
+		// Only the glint is shadowed, not the water: what the surface mirrors is the sky, and a
+		// lake in the shade of a wall still mirrors it. The sun is the one thing on this
+		// surface that an occluder can take away.
+		//
+		// The texel position is worked out here rather than interpolated, for the reason
+		// STANDART_SHADOW_TEXEL_POS gives: a uniform scale commutes with interpolation.
+		float sun_amount = 1.0f;
+
+		if (PcfMode != PCF_NONE)
+			sun_amount = GetSunAmount(PcfMode, float4(In.Depth.yzw, 1.0f), In.Depth.yz * fShadowMapSize);
+
 		float3 glint = In.LightDif.rgb
-			* (pow(saturate(dot(normal, half_vector)), WATER_GLINT_POWER) * fresnel);
+			* (pow(saturate(dot(normal, half_vector)), WATER_GLINT_POWER) * fresnel * sun_amount);
 
 		if (bWaterSunGlintDebug)
 		{
@@ -2623,6 +2711,77 @@ technique watermap_mud_high
 		PixelShader = compile PS_PROFILE_HIGH ps_main_water(true, true, true);
 	}
 }
+#if defined (SHADER_MODEL_3)
+// The shadowed counterparts, as Native has them. The engine picks these by name whenever
+// the context casts sun shadows, with no flag on the shader record and no engine change:
+// rglTechnique looks for _SHDW and _SHDWNVIDIA beside every technique and falls back to the
+// plain one when they are absent, which is what the shader model 2 build does.
+technique watermap_SHDW
+{
+	pass P0
+	{
+		VertexShader = compile VS_PROFILE vs_main_water();
+		PixelShader = compile PS_PROFILE_HIGH ps_main_water(false, true, false, PCF_DEFAULT);
+	}
+}
+technique watermap_SHDWNVIDIA
+{
+	pass P0
+	{
+		VertexShader = compile VS_PROFILE vs_main_water();
+		PixelShader = compile PS_PROFILE_EXT ps_main_water(false, true, false, PCF_NVIDIA);
+	}
+}
+technique watermap_high_SHDW
+{
+	pass P0
+	{
+		VertexShader = compile VS_PROFILE vs_main_water();
+		PixelShader = compile PS_PROFILE_HIGH ps_main_water(true, true, false, PCF_DEFAULT);
+	}
+}
+technique watermap_high_SHDWNVIDIA
+{
+	pass P0
+	{
+		VertexShader = compile VS_PROFILE vs_main_water();
+		PixelShader = compile PS_PROFILE_EXT ps_main_water(true, true, false, PCF_NVIDIA);
+	}
+}
+technique watermap_mud_SHDW
+{
+	pass P0
+	{
+		VertexShader = compile VS_PROFILE vs_main_water();
+		PixelShader = compile PS_PROFILE_HIGH ps_main_water(false, true, true, PCF_DEFAULT);
+	}
+}
+technique watermap_mud_SHDWNVIDIA
+{
+	pass P0
+	{
+		VertexShader = compile VS_PROFILE vs_main_water();
+		PixelShader = compile PS_PROFILE_EXT ps_main_water(false, true, true, PCF_NVIDIA);
+	}
+}
+technique watermap_mud_high_SHDW
+{
+	pass P0
+	{
+		VertexShader = compile VS_PROFILE vs_main_water();
+		PixelShader = compile PS_PROFILE_HIGH ps_main_water(true, true, true, PCF_DEFAULT);
+	}
+}
+technique watermap_mud_high_SHDWNVIDIA
+{
+	pass P0
+	{
+		VertexShader = compile VS_PROFILE vs_main_water();
+		PixelShader = compile PS_PROFILE_EXT ps_main_water(true, true, true, PCF_NVIDIA);
+	}
+}
+#endif
+
 /*technique watermap_for_objects
 {
 	pass P0
@@ -3063,7 +3222,8 @@ PS_OUTPUT ps_parallax_water( VS_OUTPUT_PARALLAX_WATER In, uniform const bool use
 #if defined (SHADER_MODEL_3)
 	// The sun's own reflection. No strength of its own: the fresnel above already says how
 	// much this surface returns, so brightness is sun colour times lobe times fresnel. Not
-	// shadowed, for the same reason as on the scene water - no PcfMode reaches this shader.
+	// shadowed, and here the reason stands: these techniques are not named watermap*, so
+	// the engine has no _SHDW to ask for, and Native has no parallax water to copy one from.
 	if (bWaterSunGlint)
 	{
 		float3 exact_view = normalize(In.ViewOffset.xyz);
@@ -3485,7 +3645,8 @@ PS_OUTPUT ps_parallax_water2( VS_OUTPUT_PARALLAX_WATER In, uniform const bool us
 #if defined (SHADER_MODEL_3)
 	// The sun's own reflection. No strength of its own: the fresnel above already says how
 	// much this surface returns, so brightness is sun colour times lobe times fresnel. Not
-	// shadowed, for the same reason as on the scene water - no PcfMode reaches this shader.
+	// shadowed, and here the reason stands: these techniques are not named watermap*, so
+	// the engine has no _SHDW to ask for, and Native has no parallax water to copy one from.
 	if (bWaterSunGlint)
 	{
 		float3 exact_view = normalize(In.ViewOffset.xyz);
@@ -4485,7 +4646,7 @@ PS_OUTPUT ps_main_bump( VS_OUTPUT_BUMP In, uniform const int PcfMode )
 	total_light += saturate(dot(In.SkyLightDir.xyz, normal.xyz)) * vSkyLightColor;
 	
 	#ifndef USE_LIGHTING_PASS
-		total_light += saturate(dot(In.PointLightDir.xyz, normal.xyz)) * vPointLightColor;
+		total_light += saturate(dot(In.PointLightDir.xyz, normal.xyz)) * BUMP_POINT_LIGHT_COLOR;
 	#endif
 
 	Output.RGBColor.rgb = total_light.rgb;
@@ -4535,7 +4696,7 @@ PS_OUTPUT ps_main_bump_simple( VS_OUTPUT_BUMP In, uniform const int PcfMode )
 	
 	total_light += saturate(dot(In.SkyLightDir.xyz, normal.xyz)) * vSkyLightColor;
 	#ifndef USE_LIGHTING_PASS
-		total_light += saturate(dot(In.PointLightDir.xyz, normal.xyz)) * vPointLightColor;
+		total_light += saturate(dot(In.PointLightDir.xyz, normal.xyz)) * BUMP_POINT_LIGHT_COLOR;
 	#endif
 
 	Output.RGBColor.rgb = total_light.rgb;
@@ -4596,7 +4757,7 @@ PS_OUTPUT ps_main_bump_season( VS_OUTPUT_BUMP In, uniform const int PcfMode )
 	
 	total_light += saturate(dot(In.SkyLightDir.xyz, normal.xyz)) * vSkyLightColor;
 	#ifndef USE_LIGHTING_PASS
-		total_light += saturate(dot(In.PointLightDir.xyz, normal.xyz)) * vPointLightColor;
+		total_light += saturate(dot(In.PointLightDir.xyz, normal.xyz)) * BUMP_POINT_LIGHT_COLOR;
 	#endif
 
 	Output.RGBColor.rgb = total_light.rgb;
@@ -4680,7 +4841,7 @@ PS_OUTPUT ps_main_bump_simple_multitex( VS_OUTPUT_BUMP In, uniform const int Pcf
 	
 	total_light += saturate(dot(In.SkyLightDir.xyz, normal.xyz)) * vSkyLightColor;
 	#ifndef USE_LIGHTING_PASS
-		total_light += saturate(dot(In.PointLightDir.xyz, normal.xyz)) * vPointLightColor;
+		total_light += saturate(dot(In.PointLightDir.xyz, normal.xyz)) * BUMP_POINT_LIGHT_COLOR;
 	#endif
 
 	Output.RGBColor.rgb = total_light.rgb;
@@ -4845,7 +5006,7 @@ PS_OUTPUT ps_main_bump_bark( VS_OUTPUT_BUMP In, uniform const int PcfMode )
 	
 	total_light += saturate(dot(In.SkyLightDir.xyz, normal.xyz)) * vSkyLightColor;
 	#ifndef USE_LIGHTING_PASS
-		total_light += saturate(dot(In.PointLightDir.xyz, normal.xyz)) * vPointLightColor;
+		total_light += saturate(dot(In.PointLightDir.xyz, normal.xyz)) * BUMP_POINT_LIGHT_COLOR;
 	#endif
 
 	Output.RGBColor.rgb = total_light.rgb;
@@ -5209,7 +5370,7 @@ PS_OUTPUT ps_main_parallax( VS_OUTPUT_PARALLAX In, uniform const int PcfMode )
 	
 	total_light += saturate(dot(In.SkyLightDir.xyz, normal.xyz)) * vSkyLightColor;
 	#ifndef USE_LIGHTING_PASS
-		total_light += saturate(dot(In.PointLightDir.xyz, normal.xyz)) * vPointLightColor;
+		total_light += saturate(dot(In.PointLightDir.xyz, normal.xyz)) * BUMP_POINT_LIGHT_COLOR;
 	#endif
 
 	//fresnel
@@ -5390,7 +5551,7 @@ PS_OUTPUT ps_main_parallax_multitex( VS_OUTPUT_BUMP In, uniform const int PcfMod
 	
 	total_light += saturate(dot(In.SkyLightDir.xyz, normal.xyz)) * vSkyLightColor;
 	#ifndef USE_LIGHTING_PASS
-		total_light += saturate(dot(In.PointLightDir.xyz, normal.xyz)) * vPointLightColor;
+		total_light += saturate(dot(In.PointLightDir.xyz, normal.xyz)) * BUMP_POINT_LIGHT_COLOR;
 	#endif
 
 	//fresnel
@@ -6039,10 +6200,16 @@ struct VS_OUTPUT_BUMP_DYNAMIC
 	float3 vec_to_light_1		: TEXCOORD2;
 	float3 vec_to_light_2		: TEXCOORD3;
 	#endif
-	//    float4 vec_to_light_3		: TEXCOORD4;
-	//    float4 vec_to_light_4		: TEXCOORD5;
-	//    float4 vec_to_light_5		: TEXCOORD6;
-	//    float4 vec_to_light_6		: TEXCOORD7;
+	// The four the author wrote and could not afford: three lamps was an instruction
+	// budget, not a design. Shader model 3 has the room, and these are the registers he
+	// reserved for them, named as he named them. Ten of ten input registers are in use
+	// after this, counting Fog, which is not a dedicated register under ps_3_0.
+#if defined (SHADER_MODEL_3)
+	float3 vec_to_light_3		: TEXCOORD4;
+	float3 vec_to_light_4		: TEXCOORD5;
+	float3 vec_to_light_5		: TEXCOORD6;
+	float3 vec_to_light_6		: TEXCOORD7;
+#endif
 	float  Fog					: FOG;
 };
 VS_OUTPUT_BUMP_DYNAMIC vs_main_bump_interior (float4 vPosition : POSITION, float3 vNormal : NORMAL, float2 tc : TEXCOORD0,  float3 vTangent : TANGENT, float3 vBinormal : BINORMAL, float4 vVertexColor : COLOR0)
@@ -6067,6 +6234,16 @@ VS_OUTPUT_BUMP_DYNAMIC vs_main_bump_interior (float4 vPosition : POSITION, float
 	Out.vec_to_light_1.xyz =  mul(TBNMatrix, point_to_light);
 	point_to_light = vLightPosDir[iLightIndices[2]]-vWorldPos.xyz;
 	Out.vec_to_light_2.xyz =  mul(TBNMatrix, point_to_light);
+#if defined (SHADER_MODEL_3)
+	point_to_light = vLightPosDir[iLightIndices[3]]-vWorldPos.xyz;
+	Out.vec_to_light_3.xyz =  mul(TBNMatrix, point_to_light);
+	point_to_light = vLightPosDir[iLightIndices[4]]-vWorldPos.xyz;
+	Out.vec_to_light_4.xyz =  mul(TBNMatrix, point_to_light);
+	point_to_light = vLightPosDir[iLightIndices[5]]-vWorldPos.xyz;
+	Out.vec_to_light_5.xyz =  mul(TBNMatrix, point_to_light);
+	point_to_light = vLightPosDir[iLightIndices[6]]-vWorldPos.xyz;
+	Out.vec_to_light_6.xyz =  mul(TBNMatrix, point_to_light);
+#endif
 	#endif
 	
    	Out.VertexColor = vVertexColor;
@@ -6092,6 +6269,15 @@ PS_OUTPUT ps_main_bump_interior( VS_OUTPUT_BUMP_DYNAMIC In)
  
 //	float3 abs_min_vec_to_light = float3(100000, 100000, 100000);
     
+#if defined (SHADER_MODEL_3)
+	total_light.rgb += interior_lamp(0, In.vec_to_light_0.xyz, normal, false);
+	total_light.rgb += interior_lamp(1, In.vec_to_light_1.xyz, normal, false);
+	total_light.rgb += interior_lamp(2, In.vec_to_light_2.xyz, normal, false);
+	total_light.rgb += interior_lamp(3, In.vec_to_light_3.xyz, normal, false);
+	total_light.rgb += interior_lamp(4, In.vec_to_light_4.xyz, normal, false);
+	total_light.rgb += interior_lamp(5, In.vec_to_light_5.xyz, normal, false);
+	total_light.rgb += interior_lamp(6, In.vec_to_light_6.xyz, normal, false);
+#else
 //	float LD = In.vec_to_light_0.w;
 	float LD = dot(In.vec_to_light_0.xyz,In.vec_to_light_0.xyz);
 	float3 L = normalize(In.vec_to_light_0.xyz);
@@ -6109,6 +6295,7 @@ PS_OUTPUT ps_main_bump_interior( VS_OUTPUT_BUMP_DYNAMIC In)
 	L = normalize(In.vec_to_light_2.xyz);
 	wNdotL = dot(normal, L);
 	total_light += saturate(wNdotL) * vLightDiffuse[iLightIndices[2]] /(LD);
+#endif
 	#endif
 
 //	Output.RGBColor = saturate(total_light * 0.6f) * 1.66f;
@@ -6147,6 +6334,13 @@ struct VS_OUTPUT_BUMP_DYNAMIC_NEW
 	float3 vec_to_light_2		: TEXCOORD3;
 	#endif
 	float3 ViewDir				: TEXCOORD4;
+	// Three more and not four: ViewDir has TEXCOORD4 in this variant. Ten of ten input
+	// registers are in use after this, counting Fog.
+#if defined (SHADER_MODEL_3)
+	float3 vec_to_light_3		: TEXCOORD5;
+	float3 vec_to_light_4		: TEXCOORD6;
+	float3 vec_to_light_5		: TEXCOORD7;
+#endif
 	
 	float  Fog					: FOG;
 };
@@ -6174,6 +6368,14 @@ VS_OUTPUT_BUMP_DYNAMIC_NEW vs_main_bump_interior_new (float4 vPosition : POSITIO
 	Out.vec_to_light_1.xyz =  mul(TBNMatrix, point_to_light);
 	point_to_light = vLightPosDir[iLightIndices[2]]-vWorldPos.xyz;
 	Out.vec_to_light_2.xyz =  mul(TBNMatrix, point_to_light);
+#if defined (SHADER_MODEL_3)
+	point_to_light = vLightPosDir[iLightIndices[3]]-vWorldPos.xyz;
+	Out.vec_to_light_3.xyz =  mul(TBNMatrix, point_to_light);
+	point_to_light = vLightPosDir[iLightIndices[4]]-vWorldPos.xyz;
+	Out.vec_to_light_4.xyz =  mul(TBNMatrix, point_to_light);
+	point_to_light = vLightPosDir[iLightIndices[5]]-vWorldPos.xyz;
+	Out.vec_to_light_5.xyz =  mul(TBNMatrix, point_to_light);
+#endif
 	#endif
 	
 	Out.VertexColor = vVertexColor;
@@ -6202,7 +6404,22 @@ PS_OUTPUT ps_main_bump_interior_new( VS_OUTPUT_BUMP_DYNAMIC_NEW In, uniform cons
 	float3 normal = 2.0f * tex2D(NormalTextureSampler, In.Tex0).rgb - 1.0f;
 	
 	
-	//	float LD = In.vec_to_light_0.w;
+	#if defined (SHADER_MODEL_3)
+	float3 L_0 = normalize(In.vec_to_light_0.xyz);
+	float LD_sq_0 = dot(In.vec_to_light_0.xyz, In.vec_to_light_0.xyz);
+	float LD_0 = saturate(1.0f / LD_sq_0) * point_light_window(LD_sq_0, vLightRangeSqInv[iLightIndices[0]]);
+	// Slot 0 keeps its own copy rather than going through interior_lamp, because the
+	// specular below reads L_0 and LD_0, and carrying the window inside LD_0 gives the
+	// highlight the same falloff as the diffuse. It is also the one slot that needs no
+	// count test: nothing reaches this shader with no lamp in range at all.
+	total_light.rgb += saturate(dot(normal, L_0)) * vLightDiffuse[iLightIndices[0]].rgb * LD_0;
+	total_light.rgb += interior_lamp(1, In.vec_to_light_1.xyz, normal, true);
+	total_light.rgb += interior_lamp(2, In.vec_to_light_2.xyz, normal, true);
+	total_light.rgb += interior_lamp(3, In.vec_to_light_3.xyz, normal, true);
+	total_light.rgb += interior_lamp(4, In.vec_to_light_4.xyz, normal, true);
+	total_light.rgb += interior_lamp(5, In.vec_to_light_5.xyz, normal, true);
+#else
+//	float LD = In.vec_to_light_0.w;
 	float LD_0 = saturate(1.0f / dot(In.vec_to_light_0.xyz,In.vec_to_light_0.xyz));
 	float3 L_0 = normalize(In.vec_to_light_0.xyz);
 	float wNdotL_0 = dot(normal, L_0);
@@ -6219,6 +6436,7 @@ PS_OUTPUT ps_main_bump_interior_new( VS_OUTPUT_BUMP_DYNAMIC_NEW In, uniform cons
 	float3 L_2 = normalize(In.vec_to_light_2.xyz);
 	float wNdotL_2 = dot(normal, L_2);
 	total_light += saturate(wNdotL_2) * vLightDiffuse[ iLightIndices[2] ] * (LD_2);
+#endif
 	#endif
 	
 	//	Output.RGBColor = saturate(total_light * 0.6f) * 1.66f;
@@ -6534,7 +6752,7 @@ VS_OUTPUT_STANDART vs_main_standart (uniform const int PcfMode, uniform const bo
 	float d = length(P);
 	Out.Fog = get_fog_amount_new(d, vWorldPos.z);
 		
-	CLAMP_COLOR_OUTPUT(Out.VertexLighting);
+	CLAMP_VERTEX_LIGHTING(Out.VertexLighting);
 	CLAMP_COLOR_OUTPUT(Out.VertexColor);
 #if defined (SHADER_MODEL_3)
 	Out.WorldPos.xyz = vWorldPos.xyz;
@@ -6714,7 +6932,7 @@ VS_OUTPUT_STANDART vs_main_standart_Instanced (uniform const int PcfMode, unifor
 	float d = length(P);
 	Out.Fog = get_fog_amount_new(d, vWorldPos.z);
 	
-	CLAMP_COLOR_OUTPUT(Out.VertexLighting);
+	CLAMP_VERTEX_LIGHTING(Out.VertexLighting);
 	CLAMP_COLOR_OUTPUT(Out.VertexColor);
 #if defined (SHADER_MODEL_3)
 	Out.WorldPos.xyz = vWorldPos.xyz;
@@ -6980,6 +7198,12 @@ VS_OUTPUT_STANDART vs_main_standart_sails (uniform const int PcfMode, uniform co
 	float d = length(P);
 	Out.Fog = get_fog_amount_new(d, vWorldPos.z);
 		
+	// Both of them, and this shader had neither: see CLAMP_COLOR_OUTPUT for why a
+	// shader model 3 build needs them at all. Nothing else in this file is missing
+	// them, and nothing in Native is, because Native has no sail shader.
+	CLAMP_VERTEX_LIGHTING(Out.VertexLighting);
+	CLAMP_COLOR_OUTPUT(Out.VertexColor);
+
 	return Out;
 }
 //END SAILS
@@ -8716,7 +8940,7 @@ VS_OUTPUT_STANDART vs_main_standart_face_mod (uniform const int PcfMode,
 	float d = length(P);
 	Out.Fog = get_fog_amount_new(d, vWorldPos.z);
 
-	CLAMP_COLOR_OUTPUT(Out.VertexLighting);
+	CLAMP_VERTEX_LIGHTING(Out.VertexLighting);
 	CLAMP_COLOR_OUTPUT(Out.VertexColor);
 #if defined (SHADER_MODEL_3)
 	Out.WorldPos.xyz = vWorldPos.xyz;
