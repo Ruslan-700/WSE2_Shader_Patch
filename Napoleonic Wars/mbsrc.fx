@@ -365,6 +365,7 @@ float fSkyCubeTransition = 0.0f;
 bool bDirectionalAmbient = false;
 // Off by default, so an engine that does not set it leaves the highlights alone.
 bool bSpecularFresnel = false;
+
 // Surf where the water meets the land.
 bool bWaterFoam = false;
 // The foam on its own, the water black underneath, which is the only way to tell the band
@@ -905,6 +906,36 @@ half3 calculate_point_lights_diffuse_ex_1(const float3 vWorldPos, const half3 vW
 // that range is already in hand: the second order fit of this same cube - the nine terms the
 // ambient is made of - is what the sky looks like to something that reflects everything in front
 // of it, it is seamless by construction, and it costs no texture at all.
+
+float3 get_sky_cube_reflection(float3 reflectDir, float roughness)
+{
+	float3 n = normalize(reflectDir);
+	// The mirror in x, as everywhere the cube is read: the faces were written through it.
+	float3 mirrored = float3(-n.x, n.yz);
+	// Which level this material reflects from, asked for by name rather than left to the
+	// derivatives. Uniform, so the divide is done once on the processor.
+	float lobeLevel = saturate(roughness / SKY_CUBE_LOBE_ROUGHNESS) * fSkyCubeLobeLevel;
+	float3 sharp = texCUBElod(SkyCubeSampler, float4(mirrored, lobeLevel)).rgb * vWse2SkyCube[9].xyz;
+
+	if (roughness <= 0.0f)
+		return sharp;
+
+	float3 base = vWse2SkyCube[0].xyz + vWse2SkyCube[1].xyz * n.z + vWse2SkyCube[2].xyz * (n.z * n.z);
+	float3 extra = vWse2SkyCube[3].xyz * n.x + vWse2SkyCube[4].xyz * n.y
+		+ vWse2SkyCube[5].xyz * (n.x * n.x - n.y * n.y) + vWse2SkyCube[6].xyz * (n.x * n.y)
+		+ vWse2SkyCube[7].xyz * (n.x * n.z) + vWse2SkyCube[8].xyz * (n.y * n.z);
+	// Divided by the fit's own mean over the whole sphere - the linear term integrates to nothing
+	// and z squared to a third - so the smooth end sits around one exactly as the sharp end does,
+	// and nothing changes brightness as a surface is made rougher. Unlike the ambient's shape,
+	// which divides by the average at each height: there the vertical gradient belongs to the
+	// hemisphere and has to go, here it is part of what a mirror sees and has to stay.
+	float3 mean = vWse2SkyCube[0].xyz + vWse2SkyCube[2].xyz * (1.0f / 3.0f);
+	float3 smoothEnd = (base + extra) / max(mean, 0.0001f);
+	float toSmooth = saturate((roughness - SKY_CUBE_LOBE_ROUGHNESS) / (1.0f - SKY_CUBE_LOBE_ROUGHNESS));
+
+	return lerp(sharp, smoothEnd, toSmooth);
+}
+
 // The fog in the scale THIS cube is read in. The cube arrives divided by its own average so
 // that it multiplies a highlight without changing its level, and the fog has to be divided by
 // the same average or it would not mean the same thing. Both are uniform, so the product is
@@ -946,35 +977,6 @@ static const float WATER_GLINT_POWER = 100.0f;
 float3 fog_the_mirror(float3 mirrored)
 {
 	return lerp(mirrored, vWse2SkyFog.rgb * vWse2SkyCube[9].xyz, vWse2SkyFog.a);
-}
-
-float3 get_sky_cube_reflection(float3 reflectDir, float roughness)
-{
-	float3 n = normalize(reflectDir);
-	// The mirror in x, as everywhere the cube is read: the faces were written through it.
-	float3 mirrored = float3(-n.x, n.yz);
-	// Which level this material reflects from, asked for by name rather than left to the
-	// derivatives. Uniform, so the divide is done once on the processor.
-	float lobeLevel = saturate(roughness / SKY_CUBE_LOBE_ROUGHNESS) * fSkyCubeLobeLevel;
-	float3 sharp = texCUBElod(SkyCubeSampler, float4(mirrored, lobeLevel)).rgb * vWse2SkyCube[9].xyz;
-
-	if (roughness <= 0.0f)
-		return sharp;
-
-	float3 base = vWse2SkyCube[0].xyz + vWse2SkyCube[1].xyz * n.z + vWse2SkyCube[2].xyz * (n.z * n.z);
-	float3 extra = vWse2SkyCube[3].xyz * n.x + vWse2SkyCube[4].xyz * n.y
-		+ vWse2SkyCube[5].xyz * (n.x * n.x - n.y * n.y) + vWse2SkyCube[6].xyz * (n.x * n.y)
-		+ vWse2SkyCube[7].xyz * (n.x * n.z) + vWse2SkyCube[8].xyz * (n.y * n.z);
-	// Divided by the fit's own mean over the whole sphere - the linear term integrates to nothing
-	// and z squared to a third - so the smooth end sits around one exactly as the sharp end does,
-	// and nothing changes brightness as a surface is made rougher. Unlike the ambient's shape,
-	// which divides by the average at each height: there the vertical gradient belongs to the
-	// hemisphere and has to go, here it is part of what a mirror sees and has to stay.
-	float3 mean = vWse2SkyCube[0].xyz + vWse2SkyCube[2].xyz * (1.0f / 3.0f);
-	float3 smoothEnd = (base + extra) / max(mean, 0.0001f);
-	float toSmooth = saturate((roughness - SKY_CUBE_LOBE_ROUGHNESS) / (1.0f - SKY_CUBE_LOBE_ROUGHNESS));
-
-	return lerp(sharp, smoothEnd, toSmooth);
 }
 
 // Blinn's exponent is not a roughness, but it is the only statement a material makes about how
@@ -3541,6 +3543,7 @@ struct VS_OUTPUT_ENVMAP_SPECULAR
 	// view rides in w for the Fresnel a later layer will want; it costs nothing.
 	float4 WorldReflect			: TEXCOORD5;
 #endif
+
 };
 VS_OUTPUT_ENVMAP_SPECULAR vs_envmap_specular(uniform const int PcfMode, float4 vPosition : POSITION, float3 vNormal : NORMAL, float2 tc : TEXCOORD0, float4 vColor : COLOR0)
 {
@@ -5732,6 +5735,7 @@ struct VS_OUTPUT_HAIR
 	half2 ShadowTexelPos		: TEXCOORD6;
   
 	float  Fog				    : FOG;
+
 };
 
 VS_OUTPUT_HAIR vs_hair_aniso (uniform const int PcfMode, VS_INPUT_HAIR In)

@@ -339,6 +339,20 @@ static const float WATER_RAIN_SPEED = 0.35f;
 	bool bDirectionalAmbient = false;
 	// Off by default, so an engine that does not set it leaves the highlights alone.
 	bool bSpecularFresnel = false;
+	// The strongest lamp, worked out per pixel, for meshes whose light is baked. Their baked
+	// channel is worth about four levels of 255 and is not in tangent space at all, so it has
+	// never agreed with the bumps it was lighting. Off is the decode that was there.
+	bool bStaticMeshPointLights = false;
+	// How much of a torch or a brazier reaches the highlight on skin. Zero is what this did
+	// before - the highlight came from the sun alone, and indoors the sun is black.
+	float fWse2FaceLampSpecular = 0.0f;
+	// How much of a lamp reaches the highlight on a weapon. Zero is what this family did
+	// before - its highlight came from the sun alone.
+	float fWeaponLampSpecular = 0.0f;
+	// The same for hair, which has no specular of its own from any lamp at all.
+	float fWse2HairLampSpecular = 0.0f;
+	// That streak on its own, the head black underneath.
+	bool bWse2HairLampSpecularDebug = false;
 	// Surf where the water meets the land.
 	bool bWaterFoam = false;
 	// The foam on its own, the water black underneath, which is the only way to tell the band
@@ -834,6 +848,30 @@ float3 calculate_hair_specular(float3 normal, float3 tangent, float3 lightVec, f
 	return specular;
 }
 
+#if defined (SHADER_MODEL_3)
+// The same term with the light's colour as an argument instead of the sun's, for the lamp
+// streak. The five argument version above is untouched and still serves the sun; this body
+// is COPIED from it with the one substitution, so the two cannot drift apart in silence.
+float3 calculate_hair_specular(float3 normal, float3 tangent, float3 lightVec, float3 viewVec, float2 tc, float3 lightColor)
+{
+	// shift tangents
+	float shiftTex = tex2D(Diffuse2Sampler, tc).a;
+	
+	float3 T1 = ShiftTangent(tangent, normal, specularShift.x + shiftTex);
+	float3 T2 = ShiftTangent(tangent, normal, specularShift.y + shiftTex);
+
+	float3 H = normalize(lightVec + viewVec);
+	float3 specular = lightColor * specularColor0 * HairSingleSpecularTerm(T1, H, specularExp.x);
+	float3 specular2 = lightColor * specularColor1 * HairSingleSpecularTerm(T2, H, specularExp.y);
+	float specularMask = tex2D(Diffuse2Sampler, tc * 10.0f).a;	// modulate secondary specular term with noise
+	specular2 *= specularMask;
+	float specularAttenuation = saturate(1.75 * dot(normal, lightVec) + 0.25);
+	specular = (specular + specular2) * specularAttenuation;
+	
+	return specular;
+}
+#endif
+
 float HairDiffuseTerm(float3 N, float3 L)
 {
     return saturate(0.75 * dot(N, L) + 0.25);
@@ -945,6 +983,36 @@ float4 calculate_point_lights_specular(const float3 vWorldPos, const float3 vWor
 // that range is already in hand: the second order fit of this same cube - the nine terms the
 // ambient is made of - is what the sky looks like to something that reflects everything in front
 // of it, it is seamless by construction, and it costs no texture at all.
+
+float3 get_sky_cube_reflection(float3 reflectDir, float roughness)
+{
+	float3 n = normalize(reflectDir);
+	// The mirror in x, as everywhere the cube is read: the faces were written through it.
+	float3 mirrored = float3(-n.x, n.yz);
+	// Which level this material reflects from, asked for by name rather than left to the
+	// derivatives. Uniform, so the divide is done once on the processor.
+	float lobeLevel = saturate(roughness / SKY_CUBE_LOBE_ROUGHNESS) * fSkyCubeLobeLevel;
+	float3 sharp = texCUBElod(SkyCubeSampler, float4(mirrored, lobeLevel)).rgb * vWse2SkyCube[9].xyz;
+
+	if (roughness <= 0.0f)
+		return sharp;
+
+	float3 base = vWse2SkyCube[0].xyz + vWse2SkyCube[1].xyz * n.z + vWse2SkyCube[2].xyz * (n.z * n.z);
+	float3 extra = vWse2SkyCube[3].xyz * n.x + vWse2SkyCube[4].xyz * n.y
+		+ vWse2SkyCube[5].xyz * (n.x * n.x - n.y * n.y) + vWse2SkyCube[6].xyz * (n.x * n.y)
+		+ vWse2SkyCube[7].xyz * (n.x * n.z) + vWse2SkyCube[8].xyz * (n.y * n.z);
+	// Divided by the fit's own mean over the whole sphere - the linear term integrates to nothing
+	// and z squared to a third - so the smooth end sits around one exactly as the sharp end does,
+	// and nothing changes brightness as a surface is made rougher. Unlike the ambient's shape,
+	// which divides by the average at each height: there the vertical gradient belongs to the
+	// hemisphere and has to go, here it is part of what a mirror sees and has to stay.
+	float3 mean = vWse2SkyCube[0].xyz + vWse2SkyCube[2].xyz * (1.0f / 3.0f);
+	float3 smoothEnd = (base + extra) / max(mean, 0.0001f);
+	float toSmooth = saturate((roughness - SKY_CUBE_LOBE_ROUGHNESS) / (1.0f - SKY_CUBE_LOBE_ROUGHNESS));
+
+	return lerp(sharp, smoothEnd, toSmooth);
+}
+
 // The fog in the scale THIS cube is read in. The cube arrives divided by its own average so
 // that it multiplies a highlight without changing its level, and the fog has to be divided by
 // the same average or it would not mean the same thing. Both are uniform, so the product is
@@ -994,35 +1062,6 @@ static const float WATER_GLINT_POWER = 100.0f;
 float3 fog_the_mirror(float3 mirrored)
 {
 	return lerp(mirrored, vWse2SkyFog.rgb * vWse2SkyCube[9].xyz, vWse2SkyFog.a);
-}
-
-float3 get_sky_cube_reflection(float3 reflectDir, float roughness)
-{
-	float3 n = normalize(reflectDir);
-	// The mirror in x, as everywhere the cube is read: the faces were written through it.
-	float3 mirrored = float3(-n.x, n.yz);
-	// Which level this material reflects from, asked for by name rather than left to the
-	// derivatives. Uniform, so the divide is done once on the processor.
-	float lobeLevel = saturate(roughness / SKY_CUBE_LOBE_ROUGHNESS) * fSkyCubeLobeLevel;
-	float3 sharp = texCUBElod(SkyCubeSampler, float4(mirrored, lobeLevel)).rgb * vWse2SkyCube[9].xyz;
-
-	if (roughness <= 0.0f)
-		return sharp;
-
-	float3 base = vWse2SkyCube[0].xyz + vWse2SkyCube[1].xyz * n.z + vWse2SkyCube[2].xyz * (n.z * n.z);
-	float3 extra = vWse2SkyCube[3].xyz * n.x + vWse2SkyCube[4].xyz * n.y
-		+ vWse2SkyCube[5].xyz * (n.x * n.x - n.y * n.y) + vWse2SkyCube[6].xyz * (n.x * n.y)
-		+ vWse2SkyCube[7].xyz * (n.x * n.z) + vWse2SkyCube[8].xyz * (n.y * n.z);
-	// Divided by the fit's own mean over the whole sphere - the linear term integrates to nothing
-	// and z squared to a third - so the smooth end sits around one exactly as the sharp end does,
-	// and nothing changes brightness as a surface is made rougher. Unlike the ambient's shape,
-	// which divides by the average at each height: there the vertical gradient belongs to the
-	// hemisphere and has to go, here it is part of what a mirror sees and has to stay.
-	float3 mean = vWse2SkyCube[0].xyz + vWse2SkyCube[2].xyz * (1.0f / 3.0f);
-	float3 smoothEnd = (base + extra) / max(mean, 0.0001f);
-	float toSmooth = saturate((roughness - SKY_CUBE_LOBE_ROUGHNESS) / (1.0f - SKY_CUBE_LOBE_ROUGHNESS));
-
-	return lerp(sharp, smoothEnd, toSmooth);
 }
 
 // Blinn's exponent is not a roughness, but it is the only statement a material makes about how
@@ -4249,7 +4288,24 @@ VS_OUTPUT_BUMP vs_main_bump (uniform const int PcfMode, float4 vPosition : POSIT
 	#ifdef USE_LIGHTING_PASS
 	Out.PointLightDir = vWorldPos;
 	#else
+#if defined (SHADER_MODEL_3)
+	if (bStaticMeshPointLights && iLightPointCount > 0)
+	{
+		const int light_index = iLightIndices[0];
+		float3 point_to_light = vLightPosDir[light_index] - vWorldPos.xyz;
+		float LD = dot(point_to_light, point_to_light);
+		float atten = saturate(1.0f / LD) * point_light_window(LD, vLightRangeSqInv[light_index]);
+
+		// Tangent space, like SunLightDir above, because that is the space the normal read
+		// out of the map lives in. The baked channel is not transformed at all, which is why
+		// a baked lamp has never agreed with the bumps it was supposed to be lighting.
+		Out.PointLightDir.xyz = mul(TBNMatrix, normalize(point_to_light)) * atten;
+	}
+	else
+#endif
+	{
 	Out.PointLightDir.rgb = 2.0f * vPointLightDir.rgb - 1.0f;
+	}
 	Out.PointLightDir.a = vPointLightDir.a;
 	#endif
 	
@@ -4598,7 +4654,24 @@ VS_OUTPUT_BUMP vs_main_bump_bark (uniform const int PcfMode, float4 vPosition : 
 	#ifdef USE_LIGHTING_PASS
 	Out.PointLightDir = vWorldPos;
 	#else
+#if defined (SHADER_MODEL_3)
+	if (bStaticMeshPointLights && iLightPointCount > 0)
+	{
+		const int light_index = iLightIndices[0];
+		float3 point_to_light = vLightPosDir[light_index] - vWorldPos.xyz;
+		float LD = dot(point_to_light, point_to_light);
+		float atten = saturate(1.0f / LD) * point_light_window(LD, vLightRangeSqInv[light_index]);
+
+		// Tangent space, like SunLightDir above, because that is the space the normal read
+		// out of the map lives in. The baked channel is not transformed at all, which is why
+		// a baked lamp has never agreed with the bumps it was supposed to be lighting.
+		Out.PointLightDir.xyz = mul(TBNMatrix, normalize(point_to_light)) * atten;
+	}
+	else
+#endif
+	{
 	Out.PointLightDir.rgb = 2.0f * vPointLightDir.rgb - 1.0f;
+	}
 	Out.PointLightDir.a = vPointLightDir.a;
 	#endif
 	
@@ -4899,7 +4972,24 @@ VS_OUTPUT_PARALLAX vs_main_parallax (uniform const int PcfMode, float4 vPosition
 	#ifdef USE_LIGHTING_PASS
 	Out.PointLightDir = vWorldPos;
 	#else
+#if defined (SHADER_MODEL_3)
+	if (bStaticMeshPointLights && iLightPointCount > 0)
+	{
+		const int light_index = iLightIndices[0];
+		float3 point_to_light = vLightPosDir[light_index] - vWorldPos.xyz;
+		float LD = dot(point_to_light, point_to_light);
+		float atten = saturate(1.0f / LD) * point_light_window(LD, vLightRangeSqInv[light_index]);
+
+		// Tangent space, like SunLightDir above, because that is the space the normal read
+		// out of the map lives in. The baked channel is not transformed at all, which is why
+		// a baked lamp has never agreed with the bumps it was supposed to be lighting.
+		Out.PointLightDir.xyz = mul(TBNMatrix, normalize(point_to_light)) * atten;
+	}
+	else
+#endif
+	{
 	Out.PointLightDir.rgb = 2.0f * vPointLightDir.rgb - 1.0f;
+	}
 	Out.PointLightDir.a = vPointLightDir.a;
 	#endif
 	
@@ -5328,6 +5418,12 @@ struct VS_OUTPUT_ENVMAP_SPECULAR
 	// view rides in w for the Fresnel a later layer will want; it costs nothing.
 	float4 WorldReflect			: TEXCOORD5;
 #endif
+#if defined (SHADER_MODEL_3)
+	// What the lamps put on this blade, summed at the vertex. Not added into vSpecular
+	// and not multiplied by the vertex colour: it is light arriving rather than a
+	// property of the surface, and the sun's shadow term must not reach it.
+	float3 LampSpecular		: TEXCOORD6;
+#endif
 };
 VS_OUTPUT_ENVMAP_SPECULAR vs_envmap_specular(uniform const int PcfMode, float4 vPosition : POSITION, float3 vNormal : NORMAL, float2 tc : TEXCOORD0, float4 vColor : COLOR0)
 {
@@ -5383,6 +5479,14 @@ VS_OUTPUT_ENVMAP_SPECULAR vs_envmap_specular(uniform const int PcfMode, float4 v
 	envpos.y = tempvec.z;
 	envpos += 1.0f;
 	//   envpos *= 0.5f;
+
+	#if defined (SHADER_MODEL_3)
+	// The same function two other families already call from their vertex shaders,
+	// and exclude_0 is false here because this family has no per pixel path for the
+	// strongest lamp to double.
+	Out.LampSpecular = calculate_point_lights_specular(vWorldPos.xyz, vWorldN, relative_cam_pos, false).rgb
+		* fWeaponLampSpecular;
+#endif
 
 	Out.Tex0.zw = envpos;
 
@@ -5492,6 +5596,14 @@ VS_OUTPUT_ENVMAP_SPECULAR vs_envmap_specular_Instanced(uniform const int PcfMode
 	envpos.y = tempvec.z;
 	envpos += 1.0f;
 	//   envpos *= 0.5f;
+
+	#if defined (SHADER_MODEL_3)
+	// The same function two other families already call from their vertex shaders,
+	// and exclude_0 is false here because this family has no per pixel path for the
+	// strongest lamp to double.
+	Out.LampSpecular = calculate_point_lights_specular(vWorldPos.xyz, vWorldN, relative_cam_pos, false).rgb
+		* fWeaponLampSpecular;
+#endif
 
 	Out.Tex0.zw = envpos;
 
@@ -5641,6 +5753,12 @@ PS_OUTPUT ps_envmap_specular(VS_OUTPUT_ENVMAP_SPECULAR In, uniform const int Pcf
 	}
 #endif
 
+		#if defined (SHADER_MODEL_3)
+		// Outside the sun's shadow term on purpose - a lamp is not the sun, and what it
+		// lights is exactly what the sun does not reach. Gated by the same specular map as
+		// the rest, so a blade drawn dull stays dull.
+		vcol.rgb += specTexture * In.LampSpecular;
+#endif
 		Output.RGBColor = (texColor * vcol);
 		ENVMAP_TAKE_THE_REFLECTED_SHARE(Output.RGBColor.rgb);
 		Output.RGBColor.rgb += ENVMAP_REFLECTION(In.SunLight * sun_amount + 0.3f);
@@ -5649,6 +5767,12 @@ PS_OUTPUT ps_envmap_specular(VS_OUTPUT_ENVMAP_SPECULAR In, uniform const int Pcf
 	{
 		float4 vcol = In.Color;
 		vcol.rgb += (In.SunLight.rgb + fSpecular);
+		#if defined (SHADER_MODEL_3)
+		// Outside the sun's shadow term on purpose - a lamp is not the sun, and what it
+		// lights is exactly what the sun does not reach. Gated by the same specular map as
+		// the rest, so a blade drawn dull stays dull.
+		vcol.rgb += specTexture * In.LampSpecular;
+#endif
 		Output.RGBColor = (texColor * vcol);
 		ENVMAP_TAKE_THE_REFLECTED_SHARE(Output.RGBColor.rgb);
 		Output.RGBColor.rgb += ENVMAP_REFLECTION(In.SunLight + 0.3f);
@@ -7827,6 +7951,13 @@ struct VS_OUTPUT_HAIR
 	float4 ShadowTexCoord		: TEXCOORD6;
 	float2 ShadowTexelPos		: TEXCOORD7;
 	float  Fog				    : FOG;
+#if defined (SHADER_MODEL_3)
+	// Where the strongest lamp is from this vertex, in world space and as a VECTOR rather
+	// than a direction: the pixel shader wants the distance too, and a distance recomputed
+	// from the interpolated vector keeps the bright spot of a torch half a metre from a
+	// head inside the triangle it belongs to instead of sliding it to a corner.
+	float3 PointLightVec	: TEXCOORD5;
+#endif
 };
 
 VS_OUTPUT_HAIR vs_hair_aniso (uniform const int PcfMode, VS_INPUT_HAIR In)
@@ -7894,6 +8025,15 @@ VS_OUTPUT_HAIR vs_hair_aniso (uniform const int PcfMode, VS_INPUT_HAIR In)
 
 	Out.Fog = get_fog_amount_new(d, vWorldPos.z);
 	CLAMP_COLOR_OUTPUT(Out.VertexColor);
+#if defined (SHADER_MODEL_3)
+	// One lamp, not the sum: a streak is made by a single light, and four of them
+	// summed give a smear with no direction in it. Zero when the engine sent none,
+	// and then the pixel shader drops the term.
+	Out.PointLightVec = (iLightPointCount > 0)
+		? vLightPosDir[iLightIndices[0]] - vWorldPos.xyz
+		: float3(0.0f, 0.0f, 0.0f);
+#endif
+
 	return Out;
 }
 
@@ -7952,6 +8092,15 @@ VS_OUTPUT_HAIR vs_hair_aniso_static (uniform const int PcfMode, VS_INPUT_HAIR In
 
 	Out.Fog = get_fog_amount_new(d, vWorldPos.z);
 	CLAMP_COLOR_OUTPUT(Out.VertexColor);
+#if defined (SHADER_MODEL_3)
+	// One lamp, not the sum: a streak is made by a single light, and four of them
+	// summed give a smear with no direction in it. Zero when the engine sent none,
+	// and then the pixel shader drops the term.
+	Out.PointLightVec = (iLightPointCount > 0)
+		? vLightPosDir[iLightIndices[0]] - vWorldPos.xyz
+		: float3(0.0f, 0.0f, 0.0f);
+#endif
+
 	return Out;
 }
 
@@ -7996,7 +8145,41 @@ PS_OUTPUT ps_hair_aniso(VS_OUTPUT_HAIR In, uniform const int PcfMode)
 	//total_light.rgb += diffuse+ * sun_amount;
 	total_light.rgb += In.VertexLighting.rgb;
 	
+#if defined (SHADER_MODEL_3)
+	// A lamp's own streak. NOT multiplied by sun_amount: the weapon highlight was dark beside a
+	// torch because the whole specular was multiplied by the SUN's shadow term, so a lamp was
+	// being put out by the absence of the very thing it stands in for.
+	//
+	// Inside total_light, so the hair's own colour modulates this exactly as it modulates the
+	// sun's streak. Physically a highlight should carry none of the strand's colour, but the sun
+	// term here has been tinted by it since retail, and a lamp streak behaving differently from
+	// a sun streak on one head would read as a fault long before the physics would.
+	float3 lampSpecular = 0.0f;
+
+	if (fWse2HairLampSpecular > 0.0f && iLightPointCount > 0)
+	{
+		const int lamp = iLightIndices[0];
+
+		// Guarded rather than trusted: a lamp can sit exactly on a vertex, and one over zero
+		// would take the whole head with it.
+		float LD = max(dot(In.PointLightVec, In.PointLightVec), 0.0001f);
+		float3 L = In.PointLightVec * rsqrt(LD);
+		float atten = point_light_window(LD, vLightRangeSqInv[lamp]) / LD;
+
+		lampSpecular = calculate_hair_specular(In.normal, In.tangent, L, In.viewVec,
+			In.Tex0, vLightDiffuse[lamp].rgb * (atten * fWse2HairLampSpecular));
+
+		total_light.rgb += lampSpecular;
+	}
+#endif
+
 	Output.RGBColor.rgb = total_light * final_col.rgb;
+
+#if defined (SHADER_MODEL_3)
+	// The streak on its own. A term this soft does not read against a lit scene.
+	if (bWse2HairLampSpecularDebug)
+		Output.RGBColor.rgb = lampSpecular;
+#endif
 	OUTPUT_GAMMA(Output.RGBColor.rgb);
 	
 	Output.RGBColor.a = tex1_col.a * vMaterialColor.a;
@@ -8438,6 +8621,25 @@ PS_OUTPUT ps_main_standart_face_mod( VS_OUTPUT_STANDART In, uniform const int Pc
 		
 		float fresnel = saturate(1.0f - dot(In.ViewDir, normal));
 		Output.RGBColor += fresnel * fSpecular;
+
+#if defined (SHADER_MODEL_3)
+			// A lamp's highlight on skin. The lobe, the exponent and the fresnel are all still the
+			// ones the artists set; what stops being thrown away is which colour the light is.
+			//
+			// Not multiplied by the sun's shadow term, for the reason the weapon highlight already
+			// taught: a lamp must not be put out by the absence of the very thing it stands in for.
+			if (fWse2FaceLampSpecular > 0.0f && iLightPointCount > 0)
+			{
+				const int lamp = iLightIndices[0];
+				float3 vHalfLamp = normalize( In.ViewDir + In.PointLightDir.xyz );
+				float3 lampSpecular = (vSpecularColor * vLightDiffuse[lamp]).rgb
+					* pow( saturate(dot(vHalfLamp, normal)), fMaterialPower)
+					* (In.PointLightDir.a * fWse2FaceLampSpecular);
+
+				Output.RGBColor.rgb += fresnel * lampSpecular;
+			}
+#endif
+
 	}
 	
 
@@ -11956,7 +12158,24 @@ VS_OUTPUT_BUMP vs_main_bump_billboards (uniform const int PcfMode, float4 vPosit
 	#ifdef USE_LIGHTING_PASS
 	Out.PointLightDir = vWorldPos;
 	#else
+#if defined (SHADER_MODEL_3)
+	if (bStaticMeshPointLights && iLightPointCount > 0)
+	{
+		const int light_index = iLightIndices[0];
+		float3 point_to_light = vLightPosDir[light_index] - vWorldPos.xyz;
+		float LD = dot(point_to_light, point_to_light);
+		float atten = saturate(1.0f / LD) * point_light_window(LD, vLightRangeSqInv[light_index]);
+
+		// Tangent space, like SunLightDir above, because that is the space the normal read
+		// out of the map lives in. The baked channel is not transformed at all, which is why
+		// a baked lamp has never agreed with the bumps it was supposed to be lighting.
+		Out.PointLightDir.xyz = mul(TBNMatrix, normalize(point_to_light)) * atten;
+	}
+	else
+#endif
+	{
 	Out.PointLightDir.rgb = 2.0f * vPointLightDir.rgb - 1.0f;
+	}
 	Out.PointLightDir.a = vPointLightDir.a;
 	#endif
 	
