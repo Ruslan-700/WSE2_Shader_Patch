@@ -416,6 +416,10 @@ float4 vWse2WaterAbsorb = {0.0f, 0.0f, 0.0f, 0.0f};
 ////////////////////////////////////////
 #ifdef APPLICATION_CONSTANTS
 	bool use_depth_effects = false;
+	// How much of the sun's glow a surface standing in front of it may take, as a share of the
+	// whole flare. One is retail: the smaller of a depth and one is that depth, so an engine that
+	// never heard of this parameter leaves the sun flare exactly as it was.
+	float fWse2SunFlareAirlight = 1.0f;
 	float far_clip_Inv;
 	float4 vDepthRT_HalfPixel_ViewportSizeInv;
 
@@ -8069,7 +8073,15 @@ PS_OUTPUT ps_main_depthed_flare(VS_DEPTHED_FLARE In, uniform const bool sun_like
 		
 		if(sun_like) {
 			float my_depth = 0;	//STR?: wignette like volume? tc!
-			alpha_factor = depth;
+			// Retail reads the depth as an ATTENUATION and never as an occlusion test, so a
+			// hill that blocks the sun outright still takes the glow in proportion to how far
+			// away it stands - and the furthest ground of all, the ridge against the sky, takes
+			// the most. The ceiling is what the twilight shafts already use for the same
+			// question: a surface is entitled to the air in FRONT of it, not to a share of the
+			// light it is hiding. The sky keeps the whole flare, because past the far clip
+			// there is nothing in the way, and it keeps it as depth rather than as one so that
+			// this line can only ever take light away, never add it.
+			alpha_factor = (depth >= 0.999f) ? depth : min(depth, fWse2SunFlareAirlight);
 			float fog_factor = 1.001f - (10.f * (fFogDensity+0.001f));	//0.1 -> 0.0  & 0.01 -> 1.0
 			alpha_factor *= fog_factor;
 		}

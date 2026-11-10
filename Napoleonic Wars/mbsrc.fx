@@ -56,6 +56,15 @@
 #define NUM_SIMUL_LIGHTS			NUM_LIGHTS
 #define NUM_WORLD_MATRICES			32
 
+// Where the world normal rides, and the one place that knows it. Tex0.zw, which Native uses, is
+// taken here by the environment map's coordinate, so the three carriers lend their w instead.
+// Without a normal map the interpolated SunLightDir already IS that normal.
+#if defined (SHADER_MODEL_3)
+	#define STANDART_WORLD_NORMAL(In, use_bumpmap)	((use_bumpmap) ? half3((In).SunLightDir.w, (In).SkyLightDir.w, (In).ViewDir.w) : (In).SunLightDir.xyz)
+#else
+	#define STANDART_WORLD_NORMAL(In, use_bumpmap)	half3(0.0h, 0.0h, 1.0h)
+#endif
+
 #define PCF_NONE					0
 #define PCF_DEFAULT				1
 #define PCF_NVIDIA				2
@@ -264,6 +273,63 @@ float fFogDensity = 0.05f;
 //
 // All zeroes means off, which is what an engine that does not know this parameter sends.
 float4 vHeightFog = {0.0f, 0.0f, 0.0f, 0.0f};
+#if defined (SHADER_MODEL_3)
+// The sky, projected onto nine spherical harmonics at scene load and sent every frame. The
+// first three say what the sky gives at a height whichever way one turns, which the hemisphere
+// already knows; the other six say which way round the horizon it comes from, which two flat
+// colours cannot say at all.
+//
+// [0].w is the strength, and zero there is no sky - which is what an engine that never heard of
+// this sends, and what the engine itself sends at night and indoors.
+//
+// The tenth entry belongs to the reflection rather than the ambient: xyz is one over the cube's
+// own average, per channel, and w the strength. Zero there is no reflection.
+float4 vWse2SkyCube[10] = {
+	{0.0f, 0.0f, 0.0f, 0.0f}, {0.0f, 0.0f, 0.0f, 0.0f}, {0.0f, 0.0f, 0.0f, 0.0f},
+	{0.0f, 0.0f, 0.0f, 0.0f}, {0.0f, 0.0f, 0.0f, 0.0f}, {0.0f, 0.0f, 0.0f, 0.0f},
+	{0.0f, 0.0f, 0.0f, 0.0f}, {0.0f, 0.0f, 0.0f, 0.0f}, {0.0f, 0.0f, 0.0f, 0.0f},
+	{0.0f, 0.0f, 0.0f, 0.0f}};
+// The sky cube on its own, as the multiplier it is: mid grey is one, brighter is where the cube
+// lifts the ambient and darker where it lowers it.
+bool bSkyAmbientCubeDebug = false;
+// The air between a surface and whatever it reflects: rgb is the fog's own colour and w how far
+// towards it the reflection has gone. Zero in w is clear air.
+float4 vWse2SkyFog = {0.0f, 0.0f, 0.0f, 0.0f};
+#endif
+#if defined (SHADER_MODEL_3)
+// How much of a surface's own roughness is believed when it reflects the sky. Zero reflects
+// sharply whatever the material says, which is what this did before.
+float fSkyReflectionBlur = 0.0f;
+// Which mip level of the cube carries the lobe the engine filtered. It follows the face size,
+// so the engine sends it rather than leaving the shader to guess.
+float fSkyCubeLobeLevel = 2.0f;
+// Driven to one while a probe is changing hands, which sends the reflection to the smooth end
+// of its range - and that end is the nine ambient terms, which the engine IS interpolating, so
+// the sharp sample dissolves exactly where it would have jumped. Uniform; costs nothing.
+float fSkyCubeTransition = 0.0f;
+// The sky is the other half of the light outdoors and the whole of it under cloud, and
+// nothing here ever reflected it: every reading of vSkyLightColor in this file is diffuse.
+// So mail and silk under an overcast sky, or in the shade of a wall, carry no highlight at
+// all and read as painted cloth.
+//
+// Off by default, so an engine that does not set it leaves the highlights alone.
+bool bSkyLightSpecular = false;
+// The sky highlight on its own, everything else black. A term this soft does not read
+// against a lit scene.
+bool bSkyLightSpecularDebug = false;
+// How wide the sky's own highlight is, as a fraction of the material's exponent. A narrow
+// lobe keeps the whole of the cube's content inside its own footprint and reads as a second
+// picture pasted beside the sun's glint; wide, the same expression becomes specular map
+// times sky colour times what the cube holds in the mirrored direction - which IS a
+// reflection, reached by turning a number rather than by adding a term.
+float fSkySpecularPower = 0.25f;
+// How much the sky highlight is confined to metal; see the engine key of the same name.
+// Zero is what this did before the setting existed.
+float fSkySpecularMetal = 0.0f;
+// How much the weapon's environment term stands on its own as a reflection instead of being
+// a picture lit by whatever light falls on the blade. Zero is retail behaviour to the bit.
+float fSkyReflectionMirror = 0.0f;
+#endif
     
     float reflection_factor;
   };
@@ -277,6 +343,10 @@ float4 vHeightFog = {0.0f, 0.0f, 0.0f, 0.0f};
     static const float input_gamma = 2.2f;
 
     bool use_depth_effects = false;
+    // How much of the sun's glow a surface standing in front of it may take, as a share of the
+    // whole flare. One is retail: the smaller of a depth and one is that depth, so an engine that
+    // never heard of this parameter leaves the sun flare exactly as it was.
+    float fWse2SunFlareAirlight = 1.0f;
     
     float fShadowMapSize = 4096;  
     float fShadowMapNextPixel = 1.0f / 4096;
@@ -364,6 +434,12 @@ float4 vHeightFog = {0.0f, 0.0f, 0.0f, 0.0f};
 	texture specular_texture;
 	texture normal_texture;
 	texture env_texture;
+#if defined (SHADER_MODEL_3)
+	// Six faces of sky, rendered from the scene's own dome at load, and the same render the
+	// ambient's nine numbers are projected from. Never cubic_texture: that one is bound per
+	// material to a mesh's own environment map.
+	texture sky_cube_texture;
+#endif
 	texture shadowmap_texture;
 
 	texture cubic_texture;
@@ -373,7 +449,20 @@ float4 vHeightFog = {0.0f, 0.0f, 0.0f, 0.0f};
 
 	#ifdef USE_REGISTERED_SAMPLERS
 	sampler ReflectionTextureSampler 	: register(fx_ReflectionTextureSampler_RegisterS 		) = sampler_state	{  Texture = env_texture;		}; 
-	sampler EnvTextureSampler			: register(fx_EnvTextureSampler_RegisterS				) = sampler_state	{  Texture = env_texture;		}; 
+	sampler EnvTextureSampler			: register(fx_EnvTextureSampler_RegisterS				) = sampler_state	{  Texture = env_texture;		};
+#if defined (SHADER_MODEL_3)
+// The baked sky, on the register DiffuseTextureSamplerNoWrap holds - declared in every branch of
+// this file and sampled by nothing at all, so it shares a slot with no one.
+sampler SkyCubeSampler : register(fx_DiffuseTextureSamplerNoWrap_RegisterS)
+{
+	Texture = sky_cube_texture;
+	AddressU = CLAMP;
+	AddressV = CLAMP;
+	AddressW = CLAMP;
+	MinFilter = LINEAR;
+	MagFilter = LINEAR;
+};
+#endif
 	sampler Diffuse2Sampler 			: register(fx_Diffuse2Sampler_RegisterS 				) = sampler_state	{  Texture = diffuse_texture_2;	}; 
 	sampler NormalTextureSampler		: register(fx_NormalTextureSampler_RegisterS			) = sampler_state	{  Texture = normal_texture;	}; 
 	sampler SpecularTextureSampler 		: register(fx_SpecularTextureSampler_RegisterS 			) = sampler_state	{  Texture = specular_texture;	}; 
@@ -717,7 +806,107 @@ half3 calculate_point_lights_diffuse_ex_1(const float3 vWorldPos, const half3 vW
 } */
 
 
-half3 get_ambientTerm( uint ambientTermType, half3 normal, half3 DirToSky, half sun_amount )
+#if defined (SHADER_MODEL_3)
+// Where the lobe sits on the roughness scale: the engine filters the bottom level of the chain at
+// a Phong exponent of twenty, and the shader turns an exponent into a roughness as
+// sqrt(2 / (p + 2)). One number shared with the engine, and this is the half that has to agree.
+#define SKY_CUBE_LOBE_ROUGHNESS 0.3015f
+
+// What the sky looks like to a mirror of a given roughness, as a multiplier around one.
+//
+// A polished surface reflects a POINT of the sky; a rough one reflects a patch. The smooth end of
+// that range is already in hand: the second order fit of this same cube - the nine terms the
+// ambient is made of - is what the sky looks like to something that reflects everything in front
+// of it, it is seamless by construction, and it costs no texture at all.
+// The fog in the scale THIS cube is read in. The cube arrives divided by its own average so
+// that it multiplies a highlight without changing its level, and the fog has to be divided by
+// the same average or it would not mean the same thing. Both are uniform, so the product is
+// worked out once on the processor and not per pixel.
+//
+// The weapon's sphere map does not use this one: there the reflection IS the picture rather
+// than a multiplier on it, so the fog goes in at its own strength and replaces it.
+float3 fog_the_mirror(float3 mirrored)
+{
+	return lerp(mirrored, vWse2SkyFog.rgb * vWse2SkyCube[9].xyz, vWse2SkyFog.a);
+}
+
+float3 get_sky_cube_reflection(float3 reflectDir, float roughness)
+{
+	float3 n = normalize(reflectDir);
+	// The mirror in x, as everywhere the cube is read: the faces were written through it.
+	float3 mirrored = float3(-n.x, n.yz);
+	// Which level this material reflects from, asked for by name rather than left to the
+	// derivatives. Uniform, so the divide is done once on the processor.
+	float lobeLevel = saturate(roughness / SKY_CUBE_LOBE_ROUGHNESS) * fSkyCubeLobeLevel;
+	float3 sharp = texCUBElod(SkyCubeSampler, float4(mirrored, lobeLevel)).rgb * vWse2SkyCube[9].xyz;
+
+	if (roughness <= 0.0f)
+		return sharp;
+
+	float3 base = vWse2SkyCube[0].xyz + vWse2SkyCube[1].xyz * n.z + vWse2SkyCube[2].xyz * (n.z * n.z);
+	float3 extra = vWse2SkyCube[3].xyz * n.x + vWse2SkyCube[4].xyz * n.y
+		+ vWse2SkyCube[5].xyz * (n.x * n.x - n.y * n.y) + vWse2SkyCube[6].xyz * (n.x * n.y)
+		+ vWse2SkyCube[7].xyz * (n.x * n.z) + vWse2SkyCube[8].xyz * (n.y * n.z);
+	// Divided by the fit's own mean over the whole sphere - the linear term integrates to nothing
+	// and z squared to a third - so the smooth end sits around one exactly as the sharp end does,
+	// and nothing changes brightness as a surface is made rougher. Unlike the ambient's shape,
+	// which divides by the average at each height: there the vertical gradient belongs to the
+	// hemisphere and has to go, here it is part of what a mirror sees and has to stay.
+	float3 mean = vWse2SkyCube[0].xyz + vWse2SkyCube[2].xyz * (1.0f / 3.0f);
+	float3 smoothEnd = (base + extra) / max(mean, 0.0001f);
+	float toSmooth = saturate((roughness - SKY_CUBE_LOBE_ROUGHNESS) / (1.0f - SKY_CUBE_LOBE_ROUGHNESS));
+
+	return lerp(sharp, smoothEnd, toSmooth);
+}
+
+// Blinn's exponent is not a roughness, but it is the only statement a material makes about how
+// sharp its highlight is. Uniform, so the root and the divide are done once per material.
+float get_sky_cube_roughness()
+{
+	return saturate(max(sqrt(2.0f / (fMaterialPower + 2.0f)) * fSkyReflectionBlur, fSkyCubeTransition));
+}
+
+// The place in the mirror, in the scale of the picture it replaces. The cube's mean is divided out
+// at unit brightness rather than per channel, which is what keeps its hue: the cube arrives
+// divided by its average in each channel, and using it as it comes would hand back a sunset as
+// neutral grey.
+float3 mirror_the_place(float3 picture, float3 pictureLevel, float3 worldReflect)
+{
+	float3 mirrored = get_sky_cube_reflection(worldReflect, get_sky_cube_roughness());
+	// Uniform throughout, so the reciprocal, the dot and the divide cost the shader nothing.
+	float3 cubeMean = 1.0f / vWse2SkyCube[9].xyz;
+	float3 hue = cubeMean / dot(cubeMean, 1.0f / 3.0f);
+
+	return lerp(picture, mirrored * hue * dot(pictureLevel, 1.0f / 3.0f), vWse2SkyCube[9].w);
+}
+#endif
+
+#if defined (SHADER_MODEL_3)
+// The sky's own direction, as a multiplier that averages one.
+float3 get_sky_cube_shape(float3 worldNormal)
+{
+	// Normalised because the spherical harmonics are written for a unit direction, and an
+	// interpolated vertex normal is not quite one.
+	float3 n = normalize(worldNormal);
+
+	// What the sky gives at this height whichever way round one turns. The hemisphere already
+	// says this, out of its ground colour and its sky colour, so it is the denominator rather
+	// than part of the answer.
+	float3 base = vWse2SkyCube[0].xyz + vWse2SkyCube[1].xyz * n.z + vWse2SkyCube[2].xyz * (n.z * n.z);
+
+	// And everything that depends on which way round the horizon the surface faces, which is
+	// the one thing two flat colours cannot say at all.
+	float3 extra = vWse2SkyCube[3].xyz * n.x + vWse2SkyCube[4].xyz * n.y
+		+ vWse2SkyCube[5].xyz * (n.x * n.x - n.y * n.y) + vWse2SkyCube[6].xyz * (n.x * n.y)
+		+ vWse2SkyCube[7].xyz * (n.x * n.z) + vWse2SkyCube[8].xyz * (n.y * n.z);
+
+	// One plus the second over the first. With no sky baked every term is zero, base included,
+	// and the max leaves exactly one - so a scene the engine has not baked is untouched.
+	return 1.0f + extra * (vWse2SkyCube[0].w / max(base, 0.0001f));
+}
+#endif
+
+half3 get_ambientTerm( uint ambientTermType, half3 normal, half3 DirToSky, half sun_amount, half3 worldNormal )
 {
 	half3 ambientTerm;
 	if(ambientTermType == 0)	//constant
@@ -731,6 +920,13 @@ half3 get_ambientTerm( uint ambientTermType, half3 normal, half3 DirToSky, half 
 		half lerpFactor = (dot(normal, DirToSky) + 1.0h) * 0.5h;
 		
 		ambientTerm = lerp( g_vGroundColorTEMP, vAmbientColor.rgb, lerpFactor);
+#if defined (SHADER_MODEL_3)
+		// The sky's own direction, where the engine baked it. This MULTIPLIES rather than
+		// replaces: the hemisphere follows the normal map while this is a smooth function of
+		// the vertex normal, so the product keeps the bump detail of the one and the direction
+		// of the other.
+		ambientTerm *= get_sky_cube_shape(worldNormal);
+#endif
 	}
 	/* else //if(ambientTermType == 2)	//ambient cube 
 	{
@@ -3014,6 +3210,14 @@ struct VS_OUTPUT_ENVMAP_SPECULAR
 	half2 ShadowTexelPos		: TEXCOORD4;
 	
   float  Fog				    : FOG;
+#if defined (SHADER_MODEL_3)
+	// Which way this surface reflects, in world space. The sphere map coordinate beside it is built
+	// in VIEW space, which is why the stock reflection never moves when a blade is turned: it does
+	// not know where anything is. This does, and it is worked out in the vertex shader because the
+	// direction varies smoothly and the camera is a uniform. The cosine between the normal and the
+	// view rides in w for the Fresnel a later layer will want; it costs nothing.
+	float4 WorldReflect			: TEXCOORD5;
+#endif
 };
 VS_OUTPUT_ENVMAP_SPECULAR vs_envmap_specular(uniform const int PcfMode, float4 vPosition : POSITION, float3 vNormal : NORMAL, float2 tc : TEXCOORD0, float4 vColor : COLOR0)
 {
@@ -3071,6 +3275,10 @@ VS_OUTPUT_ENVMAP_SPECULAR vs_envmap_specular(uniform const int PcfMode, float4 v
 	//   envpos *= 0.5f;
 
 	Out.Tex0.zw = envpos;
+
+#if defined (SHADER_MODEL_3)
+	Out.WorldReflect = float4(reflect(-relative_cam_pos, vWorldN), saturate(dot(vWorldN, relative_cam_pos)));
+#endif
 
 	half4 diffuse_light = vAmbientColor;
 	//   diffuse_light.rgb *= gradient_factor * (gradient_offset + vWorldN.z);
@@ -3178,6 +3386,10 @@ VS_OUTPUT_ENVMAP_SPECULAR vs_envmap_specular_Instanced(uniform const int PcfMode
 
 	Out.Tex0.zw = envpos;
 
+#if defined (SHADER_MODEL_3)
+	Out.WorldReflect = float4(reflect(-relative_cam_pos, vWorldN), saturate(dot(vWorldN, relative_cam_pos)));
+#endif
+
 	half4 diffuse_light = vAmbientColor;
 	//   diffuse_light.rgb *= gradient_factor * (gradient_offset + vWorldN.z);
 
@@ -3218,8 +3430,27 @@ VS_OUTPUT_ENVMAP_SPECULAR vs_envmap_specular_Instanced(uniform const int PcfMode
 	return Out;
 }
 
+#if defined (SHADER_MODEL_3)
+	#define ENVMAP_TAKE_THE_REFLECTED_SHARE(colour) colour *= 1.0f - mirrorFresnel * mirrorAmount
+#else
+	#define ENVMAP_TAKE_THE_REFLECTED_SHARE(colour)
+#endif
+
+#if defined (SHADER_MODEL_3)
+	#define ENVMAP_REFLECTION(litByTheBlade) 		(lerp((litByTheBlade).rgb * In.Color.rgb * specTexture, mirrorTerm, mirrorAmount) * envColor.rgb)
+#else
+	#define ENVMAP_REFLECTION(litByTheBlade) 		((litByTheBlade) * (In.Color.rgb * envColor.rgb * specTexture))
+#endif
+
 PS_OUTPUT ps_envmap_specular(VS_OUTPUT_ENVMAP_SPECULAR In, uniform const int PcfMode)
 {
+#if defined (SHADER_MODEL_3)
+	float3 mirrorTerm = 0.0f;
+	float3 mirrorFresnel = 0.0f;
+	float mirrorAmount = 0.0f;
+	float3 pictureLevel = 0.0f;
+#endif
+
 	PS_OUTPUT Output;
 
 	// Compute half vector for specular lighting
@@ -3242,6 +3473,33 @@ PS_OUTPUT ps_envmap_specular(VS_OUTPUT_ENVMAP_SPECULAR In, uniform const int Pcf
 	envpos *= 0.5f;
 */	
 	half3 envColor = tex2D(EnvTextureSampler, In.Tex0.zw).rgb;
+
+#if defined (SHADER_MODEL_3)
+	// The place this blade is actually in, instead of the village painted on the sphere map. The
+	// picture's own average is its coarsest mip - level fifteen clamps to the smallest level
+	// whatever size a module uses - so the substitution keeps the level the artist chose and
+	// changes only what is in it. Strength zero leaves the texture texel for texel.
+	if (vWse2SkyCube[9].w > 0.0f)
+	{
+		pictureLevel = tex2Dlod(EnvTextureSampler, float4(In.Tex0.zw, 0.0f, 15.0f)).rgb;
+
+		envColor = mirror_the_place(envColor, pictureLevel, In.WorldReflect.xyz);
+	}
+
+	// And then the air, at its own strength, because what is in envColor is the reflection itself
+	// and not a multiplier on one: a blade under water shows the murk rather than a village cooled
+	// by it. Outside the test above on purpose - the fog is worth having in the frame after a
+	// device reset, where the cube is gone and its strength is zero.
+	envColor = lerp(envColor, vWse2SkyFog.rgb, vWse2SkyFog.a);
+
+	// The quantity rather than the difference, unlike the ambient's view: here the quantity IS a
+	// picture, and whether it is the right picture is the whole question.
+	if (bSkyAmbientCubeDebug)
+	{
+		Output.RGBColor = float4(envColor, 1.0f);
+		return Output;
+	}
+#endif
   
 	// Compute normal dot half for specular light
 	//	float4 fSpecular = 4.0f * specColor * vSpecularColor * pow( saturate( dot( vHalf, normalize( In.worldNormal) ) ), fMaterialPower);
@@ -3254,15 +3512,38 @@ PS_OUTPUT ps_envmap_specular(VS_OUTPUT_ENVMAP_SPECULAR In, uniform const int Pcf
 		//		sun_amount *= sun_amount;
 		half4 vcol = In.Color;
 		vcol.rgb += (In.SunLight.rgb + fSpecular) * sun_amount;
+#if defined (SHADER_MODEL_3)
+	// Schlick with the specular map as F0 - which is what a metal's reflectance is - rising to
+	// one at grazing angles as every surface does.
+	//
+	// In absolute radiance rather than in the picture's level: the level match in
+	// mirror_the_place exists so a module's weapons carry exactly as much light as before, and
+	// here the whole point is that a mirror is as bright as what it mirrors, so the match is
+	// divided back out. And in the blade's own colour, which is what makes it steel rather than
+	// glass: a metal has no diffuse term at all, what it shows IS its reflection tinted by its
+	// own reflectance, and the painted texture is the artist's drawing of exactly that.
+	if (vWse2SkyCube[9].w > 0.0f)
+	{
+		float3 cubeMean = 1.0f / vWse2SkyCube[9].xyz;
+
+		mirrorFresnel = specTexture + (1.0f - specTexture) * pow(1.0f - saturate(In.WorldReflect.w), 5.0f);
+		mirrorTerm = mirrorFresnel * (dot(cubeMean, 1.0f / 3.0f) / max(dot(pictureLevel, 1.0f / 3.0f), 0.0001f));
+		mirrorAmount = saturate(fSkyReflectionMirror);
+		mirrorTerm *= texColor.rgb;
+	}
+#endif
+
 		Output.RGBColor = (texColor * vcol);
-		Output.RGBColor.rgb += (In.SunLight.rgb * sun_amount + 0.3h) * (In.Color.rgb * envColor.rgb * specTexture);
+		ENVMAP_TAKE_THE_REFLECTED_SHARE(Output.RGBColor.rgb);
+		Output.RGBColor.rgb += ENVMAP_REFLECTION(In.SunLight.rgb * sun_amount + 0.3h);
   }
   else
   {
 		half4 vcol = In.Color;
 		vcol.rgb += (In.SunLight.rgb + fSpecular);
 		Output.RGBColor = (texColor * vcol);
-		Output.RGBColor.rgb += (In.SunLight.rgb + 0.3h) * (In.Color.rgb * envColor.rgb * specTexture);
+		ENVMAP_TAKE_THE_REFLECTED_SHARE(Output.RGBColor.rgb);
+		Output.RGBColor.rgb += ENVMAP_REFLECTION(In.SunLight.rgb + 0.3h);
   }
   
 	 OUTPUT_GAMMA(Output.RGBColor.rgb);
@@ -3279,6 +3560,13 @@ PS_OUTPUT ps_envmap_specular(VS_OUTPUT_ENVMAP_SPECULAR In, uniform const int Pcf
 
 PS_OUTPUT ps_envmap_specular_singlespec(VS_OUTPUT_ENVMAP_SPECULAR In, uniform const int PcfMode)	//only differs by black-white specular texture usage
 {
+#if defined (SHADER_MODEL_3)
+	float3 mirrorTerm = 0.0f;
+	float3 mirrorFresnel = 0.0f;
+	float mirrorAmount = 0.0f;
+	float3 pictureLevel = 0.0f;
+#endif
+
 	PS_OUTPUT Output;
 	
 	// Compute half vector for specular lighting
@@ -3302,6 +3590,33 @@ PS_OUTPUT ps_envmap_specular_singlespec(VS_OUTPUT_ENVMAP_SPECULAR In, uniform co
 	envpos *= 0.5f;
 */	
 	half3 envColor = tex2D(EnvTextureSampler, In.Tex0.zw).rgb;
+
+#if defined (SHADER_MODEL_3)
+	// The place this blade is actually in, instead of the village painted on the sphere map. The
+	// picture's own average is its coarsest mip - level fifteen clamps to the smallest level
+	// whatever size a module uses - so the substitution keeps the level the artist chose and
+	// changes only what is in it. Strength zero leaves the texture texel for texel.
+	if (vWse2SkyCube[9].w > 0.0f)
+	{
+		pictureLevel = tex2Dlod(EnvTextureSampler, float4(In.Tex0.zw, 0.0f, 15.0f)).rgb;
+
+		envColor = mirror_the_place(envColor, pictureLevel, In.WorldReflect.xyz);
+	}
+
+	// And then the air, at its own strength, because what is in envColor is the reflection itself
+	// and not a multiplier on one: a blade under water shows the murk rather than a village cooled
+	// by it. Outside the test above on purpose - the fog is worth having in the frame after a
+	// device reset, where the cube is gone and its strength is zero.
+	envColor = lerp(envColor, vWse2SkyFog.rgb, vWse2SkyFog.a);
+
+	// The quantity rather than the difference, unlike the ambient's view: here the quantity IS a
+	// picture, and whether it is the right picture is the whole question.
+	if (bSkyAmbientCubeDebug)
+	{
+		Output.RGBColor = float4(envColor, 1.0f);
+		return Output;
+	}
+#endif
 	
 	// Compute normal dot half for specular light
 	//	float4 fSpecular = 4.0f * specColor * vSpecularColor * pow( saturate( dot( vHalf, normalize( In.worldNormal) ) ), fMaterialPower);
@@ -3313,15 +3628,38 @@ PS_OUTPUT ps_envmap_specular_singlespec(VS_OUTPUT_ENVMAP_SPECULAR In, uniform co
 		//		sun_amount *= sun_amount;
 		half4 vcol = In.Color;
 		vcol.rgb += (In.SunLight.rgb + fSpecular) * sun_amount;
+#if defined (SHADER_MODEL_3)
+	// Schlick with the specular map as F0 - which is what a metal's reflectance is - rising to
+	// one at grazing angles as every surface does.
+	//
+	// In absolute radiance rather than in the picture's level: the level match in
+	// mirror_the_place exists so a module's weapons carry exactly as much light as before, and
+	// here the whole point is that a mirror is as bright as what it mirrors, so the match is
+	// divided back out. And in the blade's own colour, which is what makes it steel rather than
+	// glass: a metal has no diffuse term at all, what it shows IS its reflection tinted by its
+	// own reflectance, and the painted texture is the artist's drawing of exactly that.
+	if (vWse2SkyCube[9].w > 0.0f)
+	{
+		float3 cubeMean = 1.0f / vWse2SkyCube[9].xyz;
+
+		mirrorFresnel = specTexture + (1.0f - specTexture) * pow(1.0f - saturate(In.WorldReflect.w), 5.0f);
+		mirrorTerm = mirrorFresnel * (dot(cubeMean, 1.0f / 3.0f) / max(dot(pictureLevel, 1.0f / 3.0f), 0.0001f));
+		mirrorAmount = saturate(fSkyReflectionMirror);
+		mirrorTerm *= texColor.rgb;
+	}
+#endif
+
 		Output.RGBColor = (texColor * vcol);
-		Output.RGBColor.rgb += (In.SunLight.rgb * sun_amount + 0.3h) * (In.Color.rgb * envColor.rgb * specTexture);
+		ENVMAP_TAKE_THE_REFLECTED_SHARE(Output.RGBColor.rgb);
+		Output.RGBColor.rgb += ENVMAP_REFLECTION(In.SunLight.rgb * sun_amount + 0.3h);
 	}
 	else
 	{
 		half4 vcol = In.Color;
 		vcol.rgb += (In.SunLight.rgb + fSpecular);
 		Output.RGBColor = (texColor * vcol);
-		Output.RGBColor.rgb += (In.SunLight.rgb + 0.3h) * (In.Color.rgb * envColor.rgb * specTexture);
+		ENVMAP_TAKE_THE_REFLECTED_SHARE(Output.RGBColor.rgb);
+		Output.RGBColor.rgb += ENVMAP_REFLECTION(In.SunLight.rgb + 0.3h);
 	}
 
 	OUTPUT_GAMMA(Output.RGBColor.rgb);
@@ -3611,9 +3949,20 @@ struct VS_OUTPUT_STANDART
 	#endif
 	
 	float4 Tex0					: TEXCOORD0;
+#if defined (SHADER_MODEL_3)
+	// The fourth component of each of these three carries the world normal, which the sky
+	// cube's ambient needs per pixel and which has nowhere else to ride: all ten input
+	// registers are spent, and Tex0.zw - where Native puts it - is taken here by the
+	// environment map's coordinate. Written in the same if (use_bumpmap) branch that writes
+	// the vectors and read only there.
+	half4 SunLightDir			: TEXCOORD1;
+	half4 SkyLightDir			: TEXCOORD2;
+	half4 ViewDir				: TEXCOORD3;
+#else
 	half3 SunLightDir			: TEXCOORD1;
 	half3 SkyLightDir			: TEXCOORD2;
-  half3 ViewDir				: TEXCOORD3;
+	half3 ViewDir				: TEXCOORD3;
+#endif
   half3 ShadowTexCoord		: TEXCOORD4;
 	half2 ShadowTexelPos		: TEXCOORD6;
   /*     #ifndef USE_LIGHTING_PASS 
@@ -3621,6 +3970,13 @@ struct VS_OUTPUT_STANDART
 	#endif */
   
   float  Fog					: FOG;
+#if defined (SHADER_MODEL_3)
+	// Where this pixel is, which the sky highlight needs and nothing here carried:
+	// the direction a surface mirrors is the camera and the point, and the point was
+	// missing. Written at the end of each vertex shader because two of the three move
+	// the position afterwards for the flag wave.
+	float3 WorldPos				: TEXCOORD5;
+#endif
 };
 
 VS_OUTPUT_STANDART vs_main_standart (uniform const int PcfMode, uniform const bool use_bumpmap, uniform const bool use_skinning, uniform const int flagwave_type, uniform const bool use_envmap,
@@ -3796,9 +4152,15 @@ VS_OUTPUT_STANDART vs_main_standart (uniform const int PcfMode, uniform const bo
 		half3 vWorld_tangent  = normalize(mul((half3x3)matWorld, vObjectT));
 		half3x3 TBNMatrix = half3x3(vWorld_tangent, vWorld_binormal, vWorldN); 
 
-		Out.SunLightDir = normalize(mul(TBNMatrix, -vSunDir));
-		//Out.SkyLightDir = mul(TBNMatrix, -vSkyLightDir);
-		Out.SkyLightDir = mul(TBNMatrix, half3(0,0,1)); //STR_TEMP!?
+		Out.SunLightDir.xyz = normalize(mul(TBNMatrix, -vSunDir));
+		//Out.SkyLightDir.xyz = mul(TBNMatrix, -vSkyLightDir);
+		Out.SkyLightDir.xyz = mul(TBNMatrix, half3(0,0,1)); //STR_TEMP!?
+#if defined (SHADER_MODEL_3)
+		// The world normal, split across the three spare components.
+		Out.SunLightDir.w = vWorldN.x;
+		Out.SkyLightDir.w = vWorldN.y;
+		Out.ViewDir.w = vWorldN.z;
+#endif
 		Out.VertexColor = vVertexColor;
 		
 		
@@ -3837,9 +4199,9 @@ VS_OUTPUT_STANDART vs_main_standart (uniform const int PcfMode, uniform const bo
     viewdir = normalize(vCameraPos.xyz - vWorldPos.xyz);
 		Out.ViewDir.xyz = viewdir;
 		
-		Out.SunLightDir = vWorldN;
+		Out.SunLightDir.xyz = vWorldN;
 // 		#ifndef USE_LIGHTING_PASS
-		//Out.SkyLightDir = half3(0,0,1);// -vSkyLightDir;//calculate_point_lights_specular(vWorldPos, vWorldN, viewdir, false).xyz;
+		//Out.SkyLightDir.xyz = half3(0,0,1);// -vSkyLightDir;//calculate_point_lights_specular(vWorldPos, vWorldN, viewdir, false).xyz;
 	//	#endif 
 	}
 	Out.VertexColor.a *= vMaterialColor.a;
@@ -3881,6 +4243,10 @@ VS_OUTPUT_STANDART vs_main_standart (uniform const int PcfMode, uniform const bo
 #ifdef INCLUDE_VERTEX_LIGHTING
 	CLAMP_COLOR_OUTPUT(Out.VertexLighting);
 #endif
+#if defined (SHADER_MODEL_3)
+	Out.WorldPos = vWorldPos.xyz;
+#endif
+
 	return Out;
 }
 
@@ -4059,9 +4425,15 @@ VS_OUTPUT_STANDART vs_main_standart_Instanced (uniform const int PcfMode, unifor
 		half3 vWorld_tangent  = normalize(mul((half3x3)matWorldOfInstance, vObjectT));
 		half3x3 TBNMatrix = half3x3(vWorld_tangent, vWorld_binormal, vWorldN); 
 
-		Out.SunLightDir = normalize(mul(TBNMatrix, -vSunDir));
-		//Out.SkyLightDir = mul(TBNMatrix, -vSkyLightDir);
-		Out.SkyLightDir = mul(TBNMatrix, half3(0,0,1)); //STR_TEMP!?
+		Out.SunLightDir.xyz = normalize(mul(TBNMatrix, -vSunDir));
+		//Out.SkyLightDir.xyz = mul(TBNMatrix, -vSkyLightDir);
+		Out.SkyLightDir.xyz = mul(TBNMatrix, half3(0,0,1)); //STR_TEMP!?
+#if defined (SHADER_MODEL_3)
+		// The world normal, split across the three spare components.
+		Out.SunLightDir.w = vWorldN.x;
+		Out.SkyLightDir.w = vWorldN.y;
+		Out.ViewDir.w = vWorldN.z;
+#endif
 		Out.VertexColor = vVertexColor;
 		
 		
@@ -4100,9 +4472,9 @@ VS_OUTPUT_STANDART vs_main_standart_Instanced (uniform const int PcfMode, unifor
 		viewdir =  normalize(vCameraPos.xyz - vWorldPos.xyz);
 		Out.ViewDir.xyz = viewdir;
     
-		Out.SunLightDir = vWorldN;
+		Out.SunLightDir.xyz = vWorldN;
  		//#ifndef USE_LIGHTING_PASS
-		//Out.SkyLightDir = half3(0,0,1);//-vSkyLightDir;//calculate_point_lights_specular(vWorldPos, vWorldN, viewdir, false);
+		//Out.SkyLightDir.xyz = half3(0,0,1);//-vSkyLightDir;//calculate_point_lights_specular(vWorldPos, vWorldN, viewdir, false);
 		//#endif
 	}
 
@@ -4145,6 +4517,10 @@ VS_OUTPUT_STANDART vs_main_standart_Instanced (uniform const int PcfMode, unifor
 #ifdef INCLUDE_VERTEX_LIGHTING
 	CLAMP_COLOR_OUTPUT(Out.VertexLighting);
 #endif
+#if defined (SHADER_MODEL_3)
+	Out.WorldPos = vWorldPos.xyz;
+#endif
+
 	return Out;
 }
 
@@ -4236,7 +4612,7 @@ PS_OUTPUT ps_main_standart ( VS_OUTPUT_STANDART In, uniform const int PcfMode,
 	//define ambient term:
 	const uint ambientTermType = ( terrain_color_ambient && (ps2x || !use_specularfactor) ) ? 1 : 0;
 	const half3 DirToSky = use_bumpmap ? In.SkyLightDir : half3(0.0h, 0.0h, 1.0h);
-	half3 total_light = get_ambientTerm(ambientTermType, normal, DirToSky, sun_amount);
+	half3 total_light = get_ambientTerm(ambientTermType, normal, DirToSky, sun_amount, STANDART_WORLD_NORMAL(In, use_bumpmap));
 	
 	
 	half3 aniso_specular;
@@ -4305,11 +4681,20 @@ PS_OUTPUT ps_main_standart ( VS_OUTPUT_STANDART In, uniform const int PcfMode,
 	Output.RGBColor.rgb *= tex_col.rgb;
 	Output.RGBColor.rgb *= In.VertexColor.rgb;
 	
+	#if defined (SHADER_MODEL_3)
+	// Declared out here so the debug view at the end of the shader can reach it. Zero on
+	// a surface with no specular term at all, which is the right answer for that surface.
+	float3 sky_specular = 0;
+#endif
+
 	//add specular terms 
 	if(use_specularfactor) {
 		half4 fSpecular = 0;
               
 		half4 specColor = 0.1 * spec_coef * vSpecularColor;
+		// What the map says before the material scales it, kept because the sky highlight
+		// below asks a question of it that nothing else does: whether this pixel is metal.
+		half specLevel = 1.0h;
 		if(use_specularmap) 
     {
       // if(use_coloredspecmap)
@@ -4320,6 +4705,8 @@ PS_OUTPUT ps_main_standart ( VS_OUTPUT_STANDART In, uniform const int PcfMode,
       // else
       // {
       half spec_tex_factor = dot(tex2D(SpecularTextureSampler, In.Tex0.xy).rgb, 0.33);	//get more precision from specularmap
+
+      specLevel = spec_tex_factor;
 
       if(use_coloredspecmap)
       {
@@ -4335,6 +4722,7 @@ PS_OUTPUT ps_main_standart ( VS_OUTPUT_STANDART In, uniform const int PcfMode,
 		}
 		else //if(use_specular_alpha)	//is that always true?
 		{
+			specLevel = tex_col.a;
 			specColor *= tex_col.a;
 		}
     
@@ -4343,6 +4731,58 @@ PS_OUTPUT ps_main_standart ( VS_OUTPUT_STANDART In, uniform const int PcfMode,
 		//sun specular
 		half3 vHalf = normalize( In.ViewDir.xyz + ((use_bumpmap) ?  In.SunLightDir : -vSunDir) );
 		fSpecular = sun_specColor * pow( saturate(dot(vHalf, normal)), fMaterialPower);
+
+#if defined (SHADER_MODEL_3)
+		// The sky, reflected rather than only scattered. A broad source, so the lobe is widened
+		// by fSkySpecularPower - and widening a lobe has to DIM it, which is what the energy
+		// ratio below does: a Blinn lobe normalises as (n + 8) / 8pi, so spreading the highlight
+		// over a wider cone while leaving its peak where it was would hand it light it has no
+		// right to.
+		//
+		// Not multiplied by sun_amount, deliberately: a wall in the sun's shadow still faces the
+		// sky, and the sky's diffuse term is treated the same way.
+		if (bSkyLightSpecular)
+		{
+			float3 vSkyHalf = normalize( In.ViewDir.xyz + ((use_bumpmap) ? In.SkyLightDir.xyz : -vSkyLightDir.xyz) );
+			float skyPower = fMaterialPower * fSkySpecularPower;
+
+			sky_specular = (specColor * vSkyLightColor
+				* ((skyPower + 8.0f) / (fMaterialPower + 8.0f))
+				* pow( saturate(dot(vSkyHalf, normal)), skyPower )).rgb;
+
+			// And which way it is pointing, where the engine has baked the sky. The lobe says how
+			// much sky this surface catches; the cube says what that sky looks like in the
+			// direction the surface actually mirrors - the whole difference between a helmet that
+			// reads as metal and one that reads as grey paint. It multiplies, and the cube arrives
+			// divided by its own average, so the direction is new and the amount of light is not.
+			if (vWse2SkyCube[9].w > 0.0f)
+			{
+				float3 worldNormal = STANDART_WORLD_NORMAL(In, use_bumpmap);
+				float3 worldView = normalize(vCameraPos.xyz - In.WorldPos.xyz);
+				float3 worldReflect = reflect(-worldView, normalize(worldNormal));
+				float3 mirrored = fog_the_mirror(get_sky_cube_reflection(worldReflect, get_sky_cube_roughness()));
+
+				sky_specular *= lerp(1.0f, mirrored, vWse2SkyCube[9].w);
+			}
+
+			// And only where the artist drew metal, which is a decision rather than physics. The
+			// only thing in the data that separates metal from the rest is how bright the specular
+			// map is, and the two clusters are about five times apart. At zero this is what the
+			// highlight was, on everything the module called shiny.
+			float metal = lerp(1.0f, smoothstep(0.10f, 0.30f, specLevel), fSkySpecularMetal);
+
+			sky_specular *= metal;
+
+			// And what the surface reflected it did not scatter: the highlight was otherwise
+			// adding on top of a diffuse that already had the sky's light in it, counting the same
+			// light twice. The share is the highlight over the light that made it.
+			float3 skyShare = saturate(sky_specular / max(vSkyLightColor.rgb, 0.0001f));
+
+			Output.RGBColor.rgb *= 1.0f - skyShare;
+			fSpecular.rgb += sky_specular;
+		}
+#endif
+
 		
     // If envmap then add the envmap texture onto the specmap part
     if (use_envmap)
@@ -4405,6 +4845,26 @@ PS_OUTPUT ps_main_standart ( VS_OUTPUT_STANDART In, uniform const int PcfMode,
 	}
 
 	APPLY_FOG(Output.RGBColor.rgb, In.Fog);
+#if defined (SHADER_MODEL_3)
+	// Mid grey is a multiplier of one, so this frame shows the DIFFERENCE the cube
+	// makes and not the ambient it makes it to. Halved rather than offset so the
+	// darkening side shows too: the cube takes light away from a surface facing the
+	// dull half of the sky exactly as it adds it to one facing the bright half.
+	//
+	// After the fog and the gamma deliberately - the question is how much sky this
+	// surface catches, and neither of those is part of the answer. The normal is the
+	// one this shader's own ambient was computed from, borrowed rather than retyped.
+	if (bSkyAmbientCubeDebug)
+		Output.RGBColor.rgb = get_sky_cube_shape(STANDART_WORLD_NORMAL(In, use_bumpmap)) * 0.5f;
+#endif
+
+#if defined (SHADER_MODEL_3)
+	// The sky highlight on its own, everything else black. A term this soft does not
+	// read against a lit scene.
+	if (bSkyLightSpecularDebug)
+		Output.RGBColor.rgb = sky_specular;
+#endif
+
 	return Output;
 }
 
@@ -4424,7 +4884,7 @@ PS_OUTPUT ps_main_standart_old_good( VS_OUTPUT_STANDART In, uniform const int Pc
 	
 	//define ambient term:
 	const half3 DirToSky = In.SkyLightDir;
-	half3 total_light = get_ambientTerm(1, normal, DirToSky, sun_amount);
+	half3 total_light = get_ambientTerm(1, normal, DirToSky, sun_amount, STANDART_WORLD_NORMAL(In, true));
 	
 	half4 specColor = vSunColor * (vSpecularColor*0.1);
 	if(use_specularmap) {
@@ -4474,6 +4934,19 @@ PS_OUTPUT ps_main_standart_old_good( VS_OUTPUT_STANDART In, uniform const int Pc
 	Output.RGBColor.a = In.VertexColor.a * tex_col.a;
 
 	APPLY_FOG(Output.RGBColor.rgb, In.Fog);
+#if defined (SHADER_MODEL_3)
+	// Mid grey is a multiplier of one, so this frame shows the DIFFERENCE the cube
+	// makes and not the ambient it makes it to. Halved rather than offset so the
+	// darkening side shows too: the cube takes light away from a surface facing the
+	// dull half of the sky exactly as it adds it to one facing the bright half.
+	//
+	// After the fog and the gamma deliberately - the question is how much sky this
+	// surface catches, and neither of those is part of the answer. The normal is the
+	// one this shader's own ambient was computed from, borrowed rather than retyped.
+	if (bSkyAmbientCubeDebug)
+		Output.RGBColor.rgb = get_sky_cube_shape(STANDART_WORLD_NORMAL(In, true)) * 0.5f;
+#endif
+
 	return Output;
 }
 
@@ -5277,10 +5750,16 @@ VS_OUTPUT_STANDART vs_main_standart_face_mod (uniform const int PcfMode,
 	
 
 	if(use_bumpmap) {
-		Out.SunLightDir = normalize(mul(TBNMatrix, -vSunDir));
-		Out.SkyLightDir = mul(TBNMatrix, -vSkyLightDir);
+		Out.SunLightDir.xyz = normalize(mul(TBNMatrix, -vSunDir));
+		Out.SkyLightDir.xyz = mul(TBNMatrix, -vSkyLightDir);
+#if defined (SHADER_MODEL_3)
+		// The world normal, split across the three spare components.
+		Out.SunLightDir.w = vWorldN.x;
+		Out.SkyLightDir.w = vWorldN.y;
+		Out.ViewDir.w = vWorldN.z;
+#endif
 	} else {
-		Out.SunLightDir = vWorldN;
+		Out.SunLightDir.xyz = vWorldN;
 	}
 	Out.VertexColor = vVertexColor;
 	
@@ -5335,6 +5814,10 @@ VS_OUTPUT_STANDART vs_main_standart_face_mod (uniform const int PcfMode,
 #ifdef INCLUDE_VERTEX_LIGHTING
 	CLAMP_COLOR_OUTPUT(Out.VertexLighting);
 #endif
+#if defined (SHADER_MODEL_3)
+	Out.WorldPos = vWorldPos.xyz;
+#endif
+
 	return Out;
 }
 
@@ -8069,7 +8552,15 @@ PS_OUTPUT ps_main_depthed_flare(VS_DEPTHED_FLARE In, uniform const bool sun_like
 		float alpha_factor;
 		
 		if(sun_like) {
-			alpha_factor = depth;
+			// Retail reads the depth as an ATTENUATION and never as an occlusion test, so a
+			// hill that blocks the sun outright still takes the glow in proportion to how far
+			// away it stands - and the furthest ground of all, the ridge against the sky, takes
+			// the most. The ceiling is what the twilight shafts already use for the same
+			// question: a surface is entitled to the air in FRONT of it, not to a share of the
+			// light it is hiding. The sky keeps the whole flare, because past the far clip
+			// there is nothing in the way, and it keeps it as depth rather than as one so that
+			// this line can only ever take light away, never add it.
+			alpha_factor = (depth >= 0.999f) ? depth : min(depth, fWse2SunFlareAirlight);
       float densit = (fFogDensity+0.001f);
 			float fog_factor = 1.001f - (10.f * densit);	//0.1 -> 0.0  & 0.01 -> 1.0
 			alpha_factor *= fog_factor;
