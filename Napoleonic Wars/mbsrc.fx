@@ -39,7 +39,7 @@
 // See the note on vFogColor. Under shader model 2 this is empty and the fixed function stage
 // does the work, which is why the two profiles still build byte for byte as they did.
 #if defined (SHADER_MODEL_3)
-	#define APPLY_FOG(col_rgb, fog)	(col_rgb) = lerp(vFogColor.rgb, (col_rgb), saturate(lerp(1.0f, (fog), vFogColor.a)))
+	#define APPLY_FOG(col_rgb, fog)	(col_rgb) = lerp(vFogColor.rgb, (col_rgb), apply_fog_tint(saturate(lerp(1.0f, (fog), vFogColor.a))))
 #else
 	#define APPLY_FOG(col_rgb, fog)
 #endif	// source code dependent configration definitions..
@@ -102,6 +102,10 @@ float foliage_coverage(float alpha, float threshold)
 #define FOLIAGE_CUTOUT(c, t) clip((c).a - (t));
 #define FOLIAGE_COVERAGE_OUT(a)
 #endif
+
+// How fine the rain's dimples are against the water's own ripple, and how fast they drift.
+static const float WATER_RAIN_SCALE = 30.0f;
+static const float WATER_RAIN_SPEED = 0.35f;
 
 // How much brighter a highlight gets at a grazing angle.
 #define SPECULAR_FRESNEL_MAX		3.0f
@@ -361,6 +365,32 @@ float fSkyCubeTransition = 0.0f;
 bool bDirectionalAmbient = false;
 // Off by default, so an engine that does not set it leaves the highlights alone.
 bool bSpecularFresnel = false;
+// Surf where the water meets the land.
+bool bWaterFoam = false;
+// The foam on its own, the water black underneath, which is the only way to tell the band
+// from the shoreline fade it sits on.
+bool bWaterFoamDebug = false;
+// x: how far from the edge the surf reaches, as one over the metres. y: how white it gets.
+// Zero in either is no foam, and what an engine that never heard of this sends.
+float4 vWse2Foam = {0.0f, 0.0f, 0.0f, 0.0f};
+// The sun's own reflection on the water, as opposed to the sky's.
+bool bWaterSunGlint = false;
+bool bWaterSunGlintDebug = false;
+texture foam_texture;
+// x: how hard the rain is stippling the water, nought to one and already multiplied by the
+// setting. Zero is dry weather - and what an engine that never heard of this sends.
+float4 vWse2Rain = {0.0f, 0.0f, 0.0f, 0.0f};
+// How much of each colour a metre of this water absorbs. Beer's law, and the numbers are
+// solved by the engine from the very tint and visibility the underwater fog already uses, so
+// that looking down into the water and swimming under it agree with each other instead of
+// being two unrelated guesses. Zero absorbs nothing, which is the picture before this existed.
+float4 vWse2WaterAbsorb = {0.0f, 0.0f, 0.0f, 0.0f};
+// Which way the weather is going, as a unit vector. Length is not strength: the engine
+// normalises it, because the vector it comes from is the rain's slant.
+float2 vWse2WeatherDir = {1.0f, 0.0f};
+// The one fog factor made three: rgb are the powers each channel is raised to and w how far
+// toward them to go. All ones and a zero is the flat fog this had before, to the bit.
+float4 vWse2FogTint = {1.0f, 1.0f, 1.0f, 0.0f};
 // How far below the cut-out threshold the alpha is rescaled, so that the edge a test
 // produces is one pixel wide instead of a staircase. Zero leaves the test alone, and it
 // only does anything where alpha to coverage is running.
@@ -882,6 +912,37 @@ half3 calculate_point_lights_diffuse_ex_1(const float3 vWorldPos, const half3 vW
 //
 // The weapon's sphere map does not use this one: there the reflection IS the picture rather
 // than a multiplier on it, so the fog goes in at its own strength and replaces it.
+#if defined (SHADER_MODEL_3)
+// The fog factor is exp2(-d * density), so a power on the factor is a scale on the density -
+// which is exactly what a colour-dependent extinction is. One expression, three exponents.
+float3 apply_fog_tint(float factor)
+{
+	return lerp(factor, pow(factor, vWse2FogTint.rgb), vWse2FogTint.w);
+}
+#endif
+
+#if defined (SHADER_MODEL_3)
+// On the specular stage, which the water techniques never read: a sampler register is shared
+// per PASS, so this costs none of its own.
+sampler FoamTextureSampler : register(fx_SpecularTextureSampler_RegisterS) = sampler_state
+{
+	Texture = foam_texture;
+	AddressU = WRAP;
+	AddressV = WRAP;
+	MinFilter = LINEAR;
+	MagFilter = LINEAR;
+	MipFilter = LINEAR;
+};
+
+// How coarse the foam's ripple is against the water's own, how fast it drifts, and how often
+// the painted strip repeats along the shore.
+static const float WATER_FOAM_NOISE_SCALE = 6.0f;
+static const float WATER_FOAM_NOISE_SPEED = 0.05f;
+static const float WATER_FOAM_ALONG_SHORE = 1.0f / 9.0f;
+// How tight the sun's reflection is. A hundred is about a degree, which is the sun.
+static const float WATER_GLINT_POWER = 100.0f;
+#endif
+
 float3 fog_the_mirror(float3 mirrored)
 {
 	return lerp(mirrored, vWse2SkyFog.rgb * vWse2SkyCube[9].xyz, vWse2SkyFog.a);
@@ -2155,7 +2216,15 @@ struct VS_OUTPUT_WATER
 {
 	float4 Pos          : POSITION;
   
+#if defined (SHADER_MODEL_3)
+  // z carries the swell - how far this module's own wave has lifted the vertex, in the
+  // units the depth is kept in - and w the distance along the shore the foam's strip is
+  // painted against. The fade must NOT have the swell, which is why it rides here and
+  // not inside Depth: the waterline is drawn against the resting water on purpose.
+  float4 Tex0         : TEXCOORD0;
+#else
   float2 Tex0         : TEXCOORD0;
+#endif
   float4 PosWater		: TEXCOORD1;//position according to the water camera
 	half3 CameraDir	: TEXCOORD2;//camera direction for bump
 	half4 LightDir_Alpha	: TEXCOORD3;//light direction for bump
@@ -2164,22 +2233,54 @@ struct VS_OUTPUT_WATER
 	half  Depth    	: TEXCOORD6; 
   
   float  Fog          : FOG;
+#if defined (SHADER_MODEL_3)
+	// The way to the camera in tangent space, deliberately NOT normalised: CameraDir beside
+	// it is normalised first and interpolated after, which is accurate only while the
+	// vertices are close together, and the outer water is hundreds of metres to a quad.
+	// Tangent space is constant across flat water, so this offset is linear in the vertex
+	// position and interpolates exactly.
+	//
+	// w is how open this water is - the calmness the engine bakes into the second vertex
+	// colour for every module, which the foam uses as a gate. Zero is the carrying default.
+	float4 ViewOffset	: TEXCOORD7;
+#endif
 };
-VS_OUTPUT_WATER vs_main_water(uniform const bool mud_factor, float4 vPosition : POSITION, float3 vNormal : NORMAL, float4 vColor : COLOR, float2 tc : TEXCOORD0,  float3 vTangent : TANGENT, float3 vBinormal : BINORMAL)
+VS_OUTPUT_WATER vs_main_water(uniform const bool mud_factor, float4 vPosition : POSITION, float3 vNormal : NORMAL, float4 vColor : COLOR, float2 tc : TEXCOORD0,  float3 vTangent : TANGENT, float3 vBinormal : BINORMAL
+#if defined (SHADER_MODEL_3)
+									  // The engine bakes how calm this water is into the second vertex colour, for
+									  // every module and whatever shaders it carries. Nothing here wrote it and
+									  // nothing here needs to; it has simply never been read.
+									  , float4 vCalmness : COLOR1
+#endif
+									  )
 {
 	VS_OUTPUT_WATER Out = (VS_OUTPUT_WATER) 0;
 
   // AON Water movement,
   //float4 origPosition = vPosition;
+#if defined (SHADER_MODEL_3)
+  // Declared out here because their wave is inside the branch below - and muddy water,
+  // which that branch excludes, then correctly has no swell at all.
+  float wave_height = 0.0f;
+#endif
   if(!mud_factor) // Only for non muddy water.
   {  // values are:  1; Wave_speed  2; wave distance   3;  wave height.
    // vPosition.z += ((sin((time_var * 2.2)+((vPosition.z+(vPosition.y-vPosition.x)) * 0.5)))*0.14);
+   #if defined (SHADER_MODEL_3)
+	// Read around the module's own wave, never through it: the line below is theirs and
+	// is not touched. The foam needs to know where the swell put the surface; the swell
+	// does not need to know about the foam.
+	float wse2_rest_z = vPosition.z;
+#endif
    vPosition.z += ((sin((time_var * 2.2)+((vPosition.z+(vPosition.y-vPosition.x)) * 0.5)))*vWaterWindStrength);
+#if defined (SHADER_MODEL_3)
+	wave_height = vPosition.z - wse2_rest_z;
+#endif
   }  
 
 	Out.Pos = mul(matWorldViewProj, vPosition);
 	//!Out.Pos = mul(matViewProj, vPosition);
-  Out.Tex0 = tc + texture_offset.xy;
+  Out.Tex0.xy = tc + texture_offset.xy;
 	
 	Out.PosWater = mul(matWaterWorldViewProj, vPosition);
 
@@ -2195,6 +2296,17 @@ VS_OUTPUT_WATER vs_main_water(uniform const bool mud_factor, float4 vPosition : 
 	half3x3 TBNMatrix = half3x3(vWorld_tangent, vWorld_binormal, vWorldN); 
 
 	Out.CameraDir = mul(TBNMatrix, point_to_camera_normal);
+#if defined (SHADER_MODEL_3)
+	
+	// The swell in the units the depth is kept in, so the surf runs up the beach and
+	// back with it while the waterline fade stays on the resting water.
+	Out.Tex0.z = wave_height * matWorldViewProj._m22 * far_clip_Inv;
+	// And the distance along the shore the painted strip repeats against. A fixed
+	// diagonal rather than a measured coast direction, which is what Native settled on.
+	Out.Tex0.w = dot(vWorldPos.xy, float2(0.77f, 0.64f)) * WATER_FOAM_ALONG_SHORE;
+	// Not normalised, and the calmness the engine baked riding in w.
+	Out.ViewOffset = float4(mul(TBNMatrix, vCameraPos.xyz - vWorldPos.xyz), vCalmness.r);
+#endif
 
 	
 
@@ -2234,11 +2346,38 @@ PS_OUTPUT ps_main_water( VS_OUTPUT_WATER In, uniform const bool use_high, unifor
 	}
   else
 	{
-		normal.xy = (2.0h * tex2D(NormalTextureSampler, In.Tex0).ag - 1.0h);
+		normal.xy = (2.0h * tex2D(NormalTextureSampler, In.Tex0.xy).ag - 1.0h);
+
 		normal.z = sqrt(1.0h - dot(normal.xy, normal.xy));
 	}
 	
 	
+#if defined (SHADER_MODEL_3)
+	// Rain stipple. No texture of its own: the normal map is already bound and already
+	// sampled, so reading it twice more - small, quick, and the second against the first -
+	// gives a dimpled surface for two fetches.
+	//
+	// Both layers drift the way the weather is going, and they differ from each other, which
+	// is what keeps the pair from reading as one sliding texture: different scales, and the
+	// second drifting half again as fast, so it passes the first instead of locking to it.
+	//
+	// A rough sea drowns it without being told to: a small perturbation added to an already
+	// steep normal changes little, which is the arithmetic doing for free what a second number
+	// would have done badly.
+	if (apply_depth && vWse2Rain.x > 0.0f)
+	{
+		half2 rain_drift = vWse2WeatherDir * (time_var * WATER_RAIN_SPEED);
+
+		half2 rain_a = tex2D(NormalTextureSampler, In.Tex0.xy * WATER_RAIN_SCALE
+			+ rain_drift).ag;
+		half2 rain_b = tex2D(NormalTextureSampler, In.Tex0.xy * (WATER_RAIN_SCALE * 1.37f)
+			+ rain_drift * 1.6f).ag;
+
+		normal.xy += (rain_a + rain_b - 1.0f) * vWse2Rain.x;
+		normal = normalize(normal);
+	}
+#endif
+
 	half NdotL = saturate(dot(normal, In.LightDir_Alpha.xyz));
 	//float NdotL = saturate(dot(detail_normal, In.LightDir));
 	
@@ -2360,6 +2499,18 @@ PS_OUTPUT ps_main_water( VS_OUTPUT_WATER In, uniform const bool use_high, unifor
 				refraction = tex2Dproj(ScreenTextureSampler, coord_start);
 			INPUT_OUTPUT_GAMMA(refraction.rgb);
 	
+#if defined (SHADER_MODEL_3)
+			// Beer's law on the way down and back. The thickness is the one this block has
+			// already measured - how far the bottom lies behind the surface along the view - put
+			// back into metres, and the absorption per metre is solved by the engine from the
+			// same tint and visibility the underwater fog uses.
+			//
+			// This is the half of "under the water is darker" that the alpha above cannot do:
+			// alpha mixes toward one water colour, while absorption takes the colours apart, so
+			// two metres of clear water eat more red than blue and the bottom turns.
+			float water_thickness = (depth - In.Depth) / far_clip_Inv;
+			refraction.rgb *= exp(-max(water_thickness, 0.0f) * vWse2WaterAbsorb.rgb);
+#endif
 			Output.RGBColor.rgb = lerp(Output.RGBColor.rgb, refraction.rgb, /*0.145f * fog_fresnel_factor*/ saturate(1.0h - Output.RGBColor.w) * 0.55h);
 			if(Output.RGBColor.a>0.1h)
 			{
@@ -2370,6 +2521,67 @@ PS_OUTPUT ps_main_water( VS_OUTPUT_WATER In, uniform const bool use_high, unifor
 				Output.RGBColor.a *= 1.25h;
 			}
 		}
+#if defined (SHADER_MODEL_3)
+		if (bWaterFoam)
+		{
+			// Surf at the water's edge, shaped by the quantity the waterline is already drawn
+			// with: how much water stands in front of the pixel. Read as wet * (1 - wet) it is a
+			// RING - zero at the very edge, a peak a few centimetres in, zero again in deeper
+			// water - and three things follow from that one shape. The polygon edge of the water
+			// mesh cannot show through, because the foam has faded before the mesh ends. The band
+			// follows the real waterline at pixel resolution instead of the saw tooth of a vertex
+			// band. And whatever stands IN the water - a hull, a post - sits at the outer zero of
+			// the ring rather than at its peak, so it gets a hand's width of foam at its own
+			// waterline instead of a white outline of itself.
+			//
+			// Turned upright before it is read: what the depth pass gives is the water standing
+			// along the VIEW RAY, so lying the camera down crosses more of it for the same depth.
+			// Without the cosine the band widens and slides as the camera moves.
+			float view_up = saturate(normalize(In.ViewOffset.xyz).z);
+			float wet = saturate((depth - In.Depth - In.Tex0.z) * view_up * vWse2Foam.x);
+			float surf = wet * (1.0f - wet) * 4.0f;
+
+			// How much surf this stretch is allowed at all, measured by the engine when it built
+			// the surface. A gate, not the white itself; zero is the carrying default.
+			float foam_gate = In.ViewOffset.w;
+
+			// The noise moves the edge rather than dimming it: multiplied in it could only make
+			// the band fainter, while shifted it makes the edge wander, and the gaps fall out of
+			// the same operation. Two octaves, because one cannot do both jobs - the fine one
+			// roughens the edge, the slow broad one breaks the band into stretches.
+			float2 foam_fine = tex2D(NormalTextureSampler, In.Tex0.xy * WATER_FOAM_NOISE_SCALE
+				- time_var * WATER_FOAM_NOISE_SPEED).ag;
+			float2 foam_broad = tex2D(NormalTextureSampler, In.Tex0.xy * (WATER_FOAM_NOISE_SCALE * 0.27f)
+				+ time_var * (WATER_FOAM_NOISE_SPEED * 0.4f)).ag;
+			float foam_wander = (foam_fine.x + foam_fine.y) * 0.35f
+				+ (foam_broad.x + foam_broad.y) * 0.65f - 1.0f;
+			float foam_edge = saturate(surf * foam_gate + foam_wander * 0.45f);
+
+			// And the tile, read in SHORE space rather than world space: across the band the
+			// coordinate is the ring itself, so a painted strip lies over it exactly once however
+			// wide the band is set.
+			float foam_tile = tex2D(FoamTextureSampler,
+				float2(In.Tex0.w + time_var * WATER_FOAM_NOISE_SPEED, wet)).a;
+
+			float foam = smoothstep(0.15f, 0.75f, foam_edge) * saturate(foam_tile * 1.6f) * vWse2Foam.y;
+
+			// Foam is water full of air, a white surface scattering back everything that falls on
+			// it. None of the three is a number chosen by hand, and at night they are dark together.
+			float3 foam_color = vAmbientColor.rgb + vSkyLightColor.rgb + In.LightDif.rgb;
+
+			if (bWaterFoamDebug)
+			{
+				Output.RGBColor.rgb = foam;
+				Output.RGBColor.a = 1.0f;
+			}
+			else
+			{
+				Output.RGBColor.rgb = lerp(Output.RGBColor.rgb, foam_color, foam);
+				// Opaque where it is white, or the fade would hand the bottom back through it.
+				Output.RGBColor.a = max(Output.RGBColor.a, foam);
+			}
+		}
+#endif
 	}
 
 	
@@ -2377,6 +2589,40 @@ PS_OUTPUT ps_main_water( VS_OUTPUT_WATER In, uniform const bool use_high, unifor
 	//float4 ColorSpec = fresnel * tex * pow(saturate(dot(H, normalize(normal + float3(normal.xy,0)) )), 100.0f) * In.LightDif;
 	//Output.RGBColor.rgb += ColorSpec.rgb;
 			
+#if defined (SHADER_MODEL_3)
+	// The sun's own reflection, as opposed to the sky's. No strength of its own, and that is
+	// the point rather than an omission: water reflects about two per cent head on and all of
+	// it at a grazing angle, which is exactly what the fresnel above already computes, so the
+	// brightness is sun colour times lobe times fresnel and there is no number left to pick
+	// wrongly. It needs no night or indoor case either - In.LightDif carries the sun's colour,
+	// which the engine makes black indoors and dark at night, so the term puts itself out.
+	//
+	// NOT shadowed here, unlike Native: ps_main_water there takes a PcfMode and this one does
+	// not, and giving it one would need shadow variants of the watermap techniques, which live
+	// in the module's own shader records.
+	if (bWaterSunGlint)
+	{
+		// The exact direction, not the one interpolated from the vertices - see ViewOffset.
+		float3 exact_view = normalize(In.ViewOffset.xyz);
+		float3 half_vector = normalize(In.LightDir_Alpha.xyz + exact_view);
+
+		float3 glint = In.LightDif.rgb
+			* (pow(saturate(dot(normal, half_vector)), WATER_GLINT_POWER) * fresnel);
+
+		if (bWaterSunGlintDebug)
+		{
+			// Opaque, or the blend would hand back the scene behind the water and the question
+			// would be just as open as before.
+			Output.RGBColor.rgb = glint;
+			Output.RGBColor.a = 1.0f;
+		}
+		else
+		{
+			Output.RGBColor.rgb += glint;
+		}
+	}
+#endif
+
 	OUTPUT_GAMMA(Output.RGBColor.rgb);
 	Output.RGBColor.a = saturate(Output.RGBColor.a);
 	if(!apply_depth)
