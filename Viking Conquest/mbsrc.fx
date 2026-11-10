@@ -2817,7 +2817,14 @@ struct VS_OUTPUT_PARALLAX_WATER
 	
 	
 	float4 projCoord 	: TEXCOORD6;
+#if defined (SHADER_MODEL_3)
+	// x is the depth, and yzw are the sun's shadow map coordinates riding in the three
+	// components it was never using - the same packing VS_OUTPUT_WATER uses, and for the
+	// same reason: eleven vertex outputs of eleven, so what is left is components.
+	float4 Depth    	: TEXCOORD7;
+#else
 	float  Depth    	: TEXCOORD7; 
+#endif
 	float  Fog          : FOG;///////////////
 #if defined (SHADER_MODEL_3)
 	// The way to the camera in tangent space, NOT normalised - see the same member on
@@ -2937,12 +2944,24 @@ VS_OUTPUT_PARALLAX_WATER vs_parallax_water(float4 vPosition : POSITION, float3 v
 	//Out.Depth.y = length(view_vector);
 	
 	
+#if defined (SHADER_MODEL_3)
+	// Where this water sits in the sun's own view, so the pixel shader can ask whether
+	// anything stands between it and the sun. Outside the depth effects branch, unlike the
+	// depth it shares a register with: that one serves those effects and this one serves the
+	// glint, which is drawn whether they are on or not.
+	//
+	// No division by w: the sun projects orthographically, so the fourth component is always
+	// one - which is also why three components are enough.
+	Out.Depth.yzw = mul(matSunViewProj, vPosition).xyz;
+#endif
+
 	return Out;
 }
 
 	
 
-PS_OUTPUT ps_parallax_water( VS_OUTPUT_PARALLAX_WATER In, uniform const bool use_high, uniform const bool apply_depth, uniform const bool mud_factor )
+PS_OUTPUT ps_parallax_water( VS_OUTPUT_PARALLAX_WATER In, uniform const bool use_high, uniform const bool apply_depth, uniform const bool mud_factor,
+							uniform const int PcfMode = PCF_NONE )
 { 
 	PS_OUTPUT Output;
 	
@@ -3222,15 +3241,23 @@ PS_OUTPUT ps_parallax_water( VS_OUTPUT_PARALLAX_WATER In, uniform const bool use
 #if defined (SHADER_MODEL_3)
 	// The sun's own reflection. No strength of its own: the fresnel above already says how
 	// much this surface returns, so brightness is sun colour times lobe times fresnel. Not
-	// shadowed, and here the reason stands: these techniques are not named watermap*, so
-	// the engine has no _SHDW to ask for, and Native has no parallax water to copy one from.
+	// shadowed by the module's own _SHDW techniques, which it declared and never wired:
+	// the argument stood in a comment beside each of them.
 	if (bWaterSunGlint)
 	{
 		float3 exact_view = normalize(In.ViewOffset.xyz);
 		float3 half_vector = normalize(In.LightDir_Alpha.xyz + exact_view);
 
+		// And whether the sun reaches this water at all. Only the glint is shadowed, not the
+		// water: what the surface mirrors is the sky, and a lake in the shade of a wall still
+		// mirrors it. The sun is the one thing here an occluder can take away.
+		float sun_amount = 1.0f;
+
+		if (PcfMode != PCF_NONE)
+			sun_amount = GetSunAmount(PcfMode, float4(In.Depth.yzw, 1.0f), In.Depth.yz * fShadowMapSize);
+
 		float3 glint = In.LightDif.rgb
-			* (pow(saturate(dot(normal, half_vector)), WATER_GLINT_POWER) * fresnel);
+			* (pow(saturate(dot(normal, half_vector)), WATER_GLINT_POWER) * fresnel * sun_amount);
 
 		if (bWaterSunGlintDebug)
 		{
@@ -3361,12 +3388,24 @@ VS_OUTPUT_PARALLAX_WATER vs_outer_terrain_water(float4 vPosition : POSITION, flo
 	//Out.Depth.y = length(view_vector);
 	
 	
+#if defined (SHADER_MODEL_3)
+	// Where this water sits in the sun's own view, so the pixel shader can ask whether
+	// anything stands between it and the sun. Outside the depth effects branch, unlike the
+	// depth it shares a register with: that one serves those effects and this one serves the
+	// glint, which is drawn whether they are on or not.
+	//
+	// No division by w: the sun projects orthographically, so the fourth component is always
+	// one - which is also why three components are enough.
+	Out.Depth.yzw = mul(matSunViewProj, vPosition).xyz;
+#endif
+
 	return Out;
 }
 
 
 	
-PS_OUTPUT ps_parallax_water2( VS_OUTPUT_PARALLAX_WATER In, uniform const bool use_high, uniform const bool apply_depth, uniform const bool mud_factor )
+PS_OUTPUT ps_parallax_water2( VS_OUTPUT_PARALLAX_WATER In, uniform const bool use_high, uniform const bool apply_depth, uniform const bool mud_factor,
+							uniform const int PcfMode = PCF_NONE )
 { 
 	PS_OUTPUT Output;
 	
@@ -3645,15 +3684,23 @@ PS_OUTPUT ps_parallax_water2( VS_OUTPUT_PARALLAX_WATER In, uniform const bool us
 #if defined (SHADER_MODEL_3)
 	// The sun's own reflection. No strength of its own: the fresnel above already says how
 	// much this surface returns, so brightness is sun colour times lobe times fresnel. Not
-	// shadowed, and here the reason stands: these techniques are not named watermap*, so
-	// the engine has no _SHDW to ask for, and Native has no parallax water to copy one from.
+	// shadowed by the module's own _SHDW techniques, which it declared and never wired:
+	// the argument stood in a comment beside each of them.
 	if (bWaterSunGlint)
 	{
 		float3 exact_view = normalize(In.ViewOffset.xyz);
 		float3 half_vector = normalize(In.LightDir_Alpha.xyz + exact_view);
 
+		// And whether the sun reaches this water at all. Only the glint is shadowed, not the
+		// water: what the surface mirrors is the sky, and a lake in the shade of a wall still
+		// mirrors it. The sun is the one thing here an occluder can take away.
+		float sun_amount = 1.0f;
+
+		if (PcfMode != PCF_NONE)
+			sun_amount = GetSunAmount(PcfMode, float4(In.Depth.yzw, 1.0f), In.Depth.yz * fShadowMapSize);
+
 		float3 glint = In.LightDif.rgb
-			* (pow(saturate(dot(normal, half_vector)), WATER_GLINT_POWER) * fresnel);
+			* (pow(saturate(dot(normal, half_vector)), WATER_GLINT_POWER) * fresnel * sun_amount);
 
 		if (bWaterSunGlintDebug)
 		{
@@ -3712,7 +3759,7 @@ technique parallax_water
 	pass P0
 	{
 		VertexShader = vs_parallax_water_compiled_PCF_NONE;
-		PixelShader = compile PS_PROFILE_HIGH ps_parallax_water(false, true, false);//(PCF_NONE);
+		PixelShader = compile PS_PROFILE_HIGH ps_parallax_water(false, true, false, PCF_NONE);
 	}
 }
 technique parallax_water_SHDW
@@ -3720,7 +3767,7 @@ technique parallax_water_SHDW
 	pass P0
 	{
 		VertexShader = vs_parallax_water_compiled_PCF_DEFAULT;
-		PixelShader = compile PS_PROFILE_HIGH ps_parallax_water(true, true, false);//(PCF_DEFAULT);
+		PixelShader = compile PS_PROFILE_HIGH ps_parallax_water(true, true, false, PCF_DEFAULT);
 	}
 }
 technique parallax_water_SHDWNVIDIA
@@ -3728,7 +3775,7 @@ technique parallax_water_SHDWNVIDIA
 	pass P0
 	{
 		VertexShader = vs_parallax_water_compiled_PCF_NVIDIA;
-		PixelShader = compile PS_PROFILE_EXT ps_parallax_water(true, true, false);//(PCF_NVIDIA);
+		PixelShader = compile PS_PROFILE_EXT ps_parallax_water(true, true, false, PCF_NVIDIA);
 	}
 }
 DEFINE_LIGHTING_TECHNIQUE(parallax_water, 0, 1, 0, 0, 0)
@@ -3746,7 +3793,7 @@ technique outer_terrain_water
 	pass P0
 	{
 		VertexShader = vs_outer_terrain_water_compiled_PCF_NONE;
-		PixelShader = compile PS_PROFILE_HIGH ps_parallax_water2(false, true, false);//(PCF_NONE);
+		PixelShader = compile PS_PROFILE_HIGH ps_parallax_water2(false, true, false, PCF_NONE);
 	}
 }
 technique outer_terrain_water_SHDW
@@ -3754,7 +3801,7 @@ technique outer_terrain_water_SHDW
 	pass P0
 	{
 		VertexShader = vs_outer_terrain_water_compiled_PCF_DEFAULT;
-		PixelShader = compile PS_PROFILE_HIGH ps_parallax_water2(true, true, false);//(PCF_DEFAULT);
+		PixelShader = compile PS_PROFILE_HIGH ps_parallax_water2(true, true, false, PCF_DEFAULT);
 	}
 }
 technique outer_terrain_water_SHDWNVIDIA
@@ -3762,7 +3809,7 @@ technique outer_terrain_water_SHDWNVIDIA
 	pass P0
 	{
 		VertexShader = vs_outer_terrain_water_compiled_PCF_NVIDIA;
-		PixelShader = compile PS_PROFILE_EXT ps_parallax_water2(true, true, false);//(PCF_NVIDIA);
+		PixelShader = compile PS_PROFILE_EXT ps_parallax_water2(true, true, false, PCF_NVIDIA);
 	}
 }
 DEFINE_LIGHTING_TECHNIQUE(outer_terrain_water, 0, 1, 0, 0, 0)
