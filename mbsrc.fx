@@ -494,14 +494,6 @@ float4 vWse2WaterAbsorb = {0.0f, 0.0f, 0.0f, 0.0f};
 	// taken from one spot is not possible - the key is read at startup and a restart
 	// moves the camera.
 	bool bStaticMeshPointLightsDebug = false;
-	// Light through a leaf, and light down a plant. No flora vertex shader declares a
-	// normal, so a tree here is lit the same from every side and at every hour, and the
-	// author's attempt at it is a flat six per cent of the sun. Neither term needs a
-	// normal: one asks where the eye is relative to the sun, the other reads the height
-	// weight the engine bakes for the wind.
-	//
-	// Off by default, so an engine that does not set it leaves the foliage flat.
-	bool bFloraDirectionalLight = false;
 	// The sun's own reflection on water. Without it the only sun on a lake is the one
 	// percent diffuse term, so an evening sea is lit by the sky and by nothing else, and
 	// the one thing everybody has watched water do is missing.
@@ -660,12 +652,6 @@ float4 vWse2WaterAbsorb = {0.0f, 0.0f, 0.0f, 0.0f};
 	// format: DXT1 puts black under the transparency by definition, DXT5 keeps its alpha
 	// apart from a colour nobody zeroes. The engine answers it; zero is the safe default.
 	float fUnpremultiply = 0.0f;
-	// Where the world map's relief is shaded from: [0] the direction now, [1] the direction
-	// its vertex colours were baked with. w of the first weighs the correction between them,
-	// and nought is the switch-off - what an engine that never heard of this sends, what
-	// every scene but the map sends, and what the map itself sends while its sun stands
-	// still. See get_map_relief_shading.
-	float4 vWse2MapRelief[2] = {{0.0f, 0.0f, -1.0f, 0.0f}, {0.0f, 0.0f, -1.0f, 0.0f}};
 	// Alpha to coverage is running for this draw, so the alpha a shader that cuts itself
 	// out writes is read as how much of the pixel it covers. Leaves and grass never go
 	// through the alpha test - they clip against a threshold of their own - so without
@@ -687,6 +673,20 @@ float4 vWse2WaterAbsorb = {0.0f, 0.0f, 0.0f, 0.0f};
 	// module with its own effect does not declare this either, is answered no, and keeps
 	// the depth texture it has always had.
 	float2 vWse2FoliageClip = {0.05f, 0.1f};
+	// Where the world map's relief is shaded from: [0] the direction now, [1] the direction
+	// its vertex colours were baked with. w of the first weighs the correction between them,
+	// and nought is the switch-off - what an engine that never heard of this sends, what
+	// every scene but the map sends, and what the map itself sends while its sun stands
+	// still. See get_map_relief_shading.
+	float4 vWse2MapRelief[2] = {{0.0f, 0.0f, -1.0f, 0.0f}, {0.0f, 0.0f, -1.0f, 0.0f}};
+	// Light through a leaf, and light down a plant. No flora vertex shader declares a
+	// normal, so a tree here is lit the same from every side and at every hour, and the
+	// author's attempt at it is a flat six per cent of the sun. Neither term needs a
+	// normal: one asks where the eye is relative to the sun, the other reads the height
+	// weight the engine bakes for the wind.
+	//
+	// Off by default, so an engine that does not set it leaves the foliage flat.
+	bool bFloraDirectionalLight = false;
 	// How far the loose ends of a head of hair swing, one being the amplitude this was tuned
 	// at - about a centimetre at the tip of a long lock. Zero is retail to the bit: the hair
 	// stands welded to the skull, which is what an engine that never heard of this leaves
@@ -1068,7 +1068,6 @@ float get_fog_amount(float d)
 // The phase is taken from the world position, so a gust crosses a field rather than every
 // plant swaying in step; and the second axis runs at half the rate and half the distance,
 // which turns a straight shake into a lean and a recover.
-#if defined (SHADER_MODEL_3)
 // The sun seen through the leaf. vSunDir points the way the light travels, so the eye
 // lies along it when the sun is directly behind the crown and the dot is one; walk
 // round the tree and it falls away. No normal is needed and none exists here.
@@ -1079,7 +1078,6 @@ float3 flora_translucency(const float3 vWorldPos)
 	return vSunColor.rgb * (FLORA_TRANSLUCENCY
 		* pow(saturate(dot(viewDir, vSunDir)), FLORA_TRANSLUCENCY_POWER));
 }
-#endif
 
 float3 calc_flora_wind(float2 world_xy, float weight)
 {
@@ -7102,7 +7100,6 @@ VS_OUTPUT_FLORA vs_flora(uniform const int PcfMode, float4 vPosition : POSITION,
 	//shadow mapping variables
 	Out.SunLight = (vSunColor * 0.34f)* vMaterialColor * vColor;
 
-#if defined (SHADER_MODEL_3)
 	if (bFloraDirectionalLight)
 	{
 		// Up the plant, from the weight baked for the wind: nought at the base, one at the
@@ -7110,7 +7107,6 @@ VS_OUTPUT_FLORA vs_flora(uniform const int PcfMode, float4 vPosition : POSITION,
 		Out.SunLight.rgb *= lerp(1.0f - FLORA_CANOPY_CONTRAST, 1.0f + FLORA_CANOPY_CONTRAST, vWindWeight.a);
 		Out.SunLight.rgb += flora_translucency(vWorldPos.xyz) * vMaterialColor.rgb * vColor.rgb;
 	}
-#endif
 
 	if (PcfMode != PCF_NONE)
 	{
@@ -7155,12 +7151,10 @@ VS_OUTPUT_FLORA vs_flora_Instanced(uniform const int PcfMode, float4 vPosition :
 	//shadow mapping variables
 	Out.SunLight = (vSunColor * 0.34f)* vMaterialColor * vColor;
 
-#if defined (SHADER_MODEL_3)
 	// No height weight here: the instanced path declares no COLOR1 at all, so this one
 	// gets the light through the leaf and not the gradient down the plant.
 	if (bFloraDirectionalLight)
 		Out.SunLight.rgb += flora_translucency(vWorldPos.xyz) * vMaterialColor.rgb * vColor.rgb;
-#endif
 
 	if (PcfMode != PCF_NONE)
 	{
@@ -7279,13 +7273,11 @@ VS_OUTPUT_FLORA vs_grass(uniform const int PcfMode, float4 vPosition : POSITION,
 		Out.SunLight = vSunColor * 0.5f * vColor;
 	}
 
-#if defined (SHADER_MODEL_3)
 	// Added after both branches, and no gradient down the blade: grass is thirty
 	// centimetres tall and has no crown to speak of. Backlit it does light up, and a
 	// field against a low sun is where that reads most.
 	if (bFloraDirectionalLight)
 		Out.SunLight.rgb += flora_translucency(vWorldPos.xyz) * vColor.rgb;
-#endif
 	//shadow mapping variables end
 	//apply fog
 	float d = length(P);
@@ -7439,18 +7431,13 @@ DEFINE_LIGHTING_TECHNIQUE(grass, 0, 0, 0, 0, 0)
 // one of these vertex shaders already ends with is what catches that.
 float get_map_relief_shading(float3 vWorldN)
 {
-#if defined (SHADER_MODEL_3)
+
 	float2 n_dot_l = saturate(float2(dot(vWorldN, -vWse2MapRelief[0].xyz),
 									 dot(vWorldN, -vWse2MapRelief[1].xyz)));
 	// The engine's own expression, twice over: min(lightAmount * 1.3 + 0.1, 1).
 	float2 shading = min(n_dot_l * n_dot_l * 1.3f + 0.1f, 1.0f);
 
 	return lerp(1.0f, shading.x / shading.y, vWse2MapRelief[0].w);
-#else
-	// Model 2 keeps the baked shading and is sent nothing. The folded constant leaves the
-	// four map vertex shaders byte for byte as they were, and the map looks as it always has.
-	return 1.0f;
-#endif
 }
 
 //---
