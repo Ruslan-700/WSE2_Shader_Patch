@@ -3116,11 +3116,30 @@ struct VS_OUTPUT
 	half2 ShadowTexelPos		: TEXCOORD3;
   
   float  Fog				    : FOG;
+#if defined (SHADER_MODEL_3)
+	// The bind pose position for the blood decals. A register of its own, not a packing:
+	// this structure uses five of its ten and has the room, and a whole float keeps the
+	// position out of the half precision the Napoleonic Wars copy writes its interpolators
+	// in. Written only when use_blood, so the pixel shader of the techniques that draw the
+	// static world is byte for byte what it was. Their VERTEX shader is not quite: the
+	// member is zeroed with the rest of the structure whether it is used or not, which is
+	// one mov, measured - 61 instructions to 62, 138 to 140. One interpolator's worth of
+	// zero on a family that draws 69, 16 and 86 materials; the alternative was a third
+	// component in a half register, and a bind pose wants float.
+	float3 BindPos				: TEXCOORD4;
+#endif
 };
 
-VS_OUTPUT vs_main(uniform const int PcfMode, uniform const bool UseSecondLight, float4 vPosition : POSITION, float3 vNormal : NORMAL, float2 tc : TEXCOORD0, float4 vColor : COLOR0, float4 vLightColor : COLOR1)
+VS_OUTPUT vs_main(uniform const int PcfMode, uniform const bool UseSecondLight, uniform const bool use_blood, float4 vPosition : POSITION, float3 vNormal : NORMAL, float2 tc : TEXCOORD0, float4 vColor : COLOR0, float4 vLightColor : COLOR1)
 {
 	INITIALIZE_OUTPUT(VS_OUTPUT, Out);
+
+#if defined (SHADER_MODEL_3)
+	// vPosition is the bind pose already: it is what skinning_deform consumes below and what
+	// the engine measured the hit against, so nothing is computed or sent for it.
+	if (use_blood)
+		Out.BindPos = vPosition.xyz;
+#endif
 
 	Out.Pos = mul(matWorldViewProj, vPosition);
 
@@ -3174,7 +3193,7 @@ VS_OUTPUT vs_main(uniform const int PcfMode, uniform const bool UseSecondLight, 
 	return Out;
 }
 
-VS_OUTPUT vs_main_Instanced(uniform const int PcfMode, uniform const bool UseSecondLight, float4 vPosition : POSITION, float3 vNormal : NORMAL, float2 tc : TEXCOORD0, float4 vColor : COLOR0, float4 vLightColor : COLOR1,
+VS_OUTPUT vs_main_Instanced(uniform const int PcfMode, uniform const bool UseSecondLight, uniform const bool use_blood, float4 vPosition : POSITION, float3 vNormal : NORMAL, float2 tc : TEXCOORD0, float4 vColor : COLOR0, float4 vLightColor : COLOR1,
 							 //instance data:
 						   float3   vInstanceData0 : TEXCOORD1,
 						   float3   vInstanceData1 : TEXCOORD2,
@@ -3182,6 +3201,13 @@ VS_OUTPUT vs_main_Instanced(uniform const int PcfMode, uniform const bool UseSec
 						   float3   vInstanceData3 : TEXCOORD4)
 {
 	INITIALIZE_OUTPUT(VS_OUTPUT, Out);
+
+#if defined (SHADER_MODEL_3)
+	// vPosition is the bind pose already: it is what skinning_deform consumes below and what
+	// the engine measured the hit against, so nothing is computed or sent for it.
+	if (use_blood)
+		Out.BindPos = vPosition.xyz;
+#endif
 
 	float4x4 matWorldOfInstance = build_instance_frame_matrix(vInstanceData0, vInstanceData1, vInstanceData2, vInstanceData3);
 	
@@ -3239,7 +3265,7 @@ VS_OUTPUT vs_main_Instanced(uniform const int PcfMode, uniform const bool UseSec
 }
 
 
-PS_OUTPUT ps_main(VS_OUTPUT In, uniform const int PcfMode)
+PS_OUTPUT ps_main(VS_OUTPUT In, uniform const int PcfMode, uniform const bool use_blood)
 {
 	PS_OUTPUT Output;
 	
@@ -3257,21 +3283,60 @@ PS_OUTPUT ps_main(VS_OUTPUT In, uniform const int PcfMode)
 	OUTPUT_GAMMA(Output.RGBColor.rgb);
 	
 	SHARPEN_ALPHA_TEST(Output.RGBColor.a);
+
+#if defined (SHADER_MODEL_3)
+	// The stain the lit family has taken since the decals were built, on the one shader of
+	// the agent that never read it. Three of this shader's five techniques are the agent's -
+	// diffuse_dynamic, its instanced twin and skin_diffuse - and they are where the costume
+	// materials, the armour at its second level of detail, the shields and the riding horses
+	// are drawn. The other two draw the static world and compile without any of this.
+	//
+	// After the gamma and before the fog, where ps_main_standart has it, so one stain is the
+	// same shade whichever shader drew the surface under it.
+	if (use_blood && iWse2BloodHitCount > 0)
+	{
+		Output.RGBColor.rgb *= lerp(1.0f, vWse2BloodColor.rgb, blood_coverage(In.BindPos));
+	}
+#endif
+
 	APPLY_FOG(Output.RGBColor.rgb, In.Fog);
 	return Output;
 }
 
-VertexShader vs_main_compiled_PCF_NONE_true = compile VS_PROFILE vs_main(PCF_NONE, true);
-VertexShader vs_main_compiled_PCF_DEFAULT_true = compile VS_PROFILE vs_main(PCF_DEFAULT, true);
-VertexShader vs_main_compiled_PCF_NVIDIA_true = compile VS_PROFILE_EXT vs_main(PCF_NVIDIA, true);
+VertexShader vs_main_compiled_PCF_NONE_true = compile VS_PROFILE vs_main(PCF_NONE, true, false);
+VertexShader vs_main_compiled_PCF_DEFAULT_true = compile VS_PROFILE vs_main(PCF_DEFAULT, true, false);
+VertexShader vs_main_compiled_PCF_NVIDIA_true = compile VS_PROFILE_EXT vs_main(PCF_NVIDIA, true, false);
 
-VertexShader vs_main_compiled_PCF_NONE_false = compile VS_PROFILE vs_main(PCF_NONE, false);
-VertexShader vs_main_compiled_PCF_DEFAULT_false = compile VS_PROFILE vs_main(PCF_DEFAULT, false);
-VertexShader vs_main_compiled_PCF_NVIDIA_false = compile VS_PROFILE_EXT vs_main(PCF_NVIDIA, false);
+VertexShader vs_main_compiled_PCF_NONE_false = compile VS_PROFILE vs_main(PCF_NONE, false, false);
 
-PixelShader ps_main_compiled_PCF_NONE = compile PS_PROFILE ps_main(PCF_NONE);
-PixelShader ps_main_compiled_PCF_DEFAULT = compile PS_PROFILE ps_main(PCF_DEFAULT);
-PixelShader ps_main_compiled_PCF_NVIDIA = compile PS_PROFILE_EXT ps_main(PCF_NVIDIA);
+VertexShader vs_main_compiled_PCF_DEFAULT_false = compile VS_PROFILE vs_main(PCF_DEFAULT, false, false);
+VertexShader vs_main_compiled_PCF_NVIDIA_false = compile VS_PROFILE_EXT vs_main(PCF_NVIDIA, false, false);
+
+PixelShader ps_main_compiled_PCF_NONE = compile PS_PROFILE ps_main(PCF_NONE, false);
+PixelShader ps_main_compiled_PCF_DEFAULT = compile PS_PROFILE ps_main(PCF_DEFAULT, false);
+PixelShader ps_main_compiled_PCF_NVIDIA = compile PS_PROFILE_EXT ps_main(PCF_NVIDIA, false);
+
+#if defined (SHADER_MODEL_3)
+// Blood is a model 3 feature, so the variants that carry it exist only there. Under model 2
+// these names are the plain shaders, which keeps that build byte for byte: an effect with six
+// more objects in it is a different file even when every object in it is unchanged.
+#define WSE2_AGENT_BLOOD true
+VertexShader vs_main_compiled_PCF_NONE_blood = compile VS_PROFILE vs_main(PCF_NONE, false, true);
+VertexShader vs_main_compiled_PCF_DEFAULT_blood = compile VS_PROFILE vs_main(PCF_DEFAULT, false, true);
+VertexShader vs_main_compiled_PCF_NVIDIA_blood = compile VS_PROFILE_EXT vs_main(PCF_NVIDIA, false, true);
+PixelShader ps_main_compiled_PCF_NONE_blood = compile PS_PROFILE ps_main(PCF_NONE, true);
+PixelShader ps_main_compiled_PCF_DEFAULT_blood = compile PS_PROFILE ps_main(PCF_DEFAULT, true);
+PixelShader ps_main_compiled_PCF_NVIDIA_blood = compile PS_PROFILE_EXT ps_main(PCF_NVIDIA, true);
+#else
+#define WSE2_AGENT_BLOOD false
+#define vs_main_compiled_PCF_NONE_blood vs_main_compiled_PCF_NONE_false
+#define vs_main_compiled_PCF_DEFAULT_blood vs_main_compiled_PCF_DEFAULT_false
+#define vs_main_compiled_PCF_NVIDIA_blood vs_main_compiled_PCF_NVIDIA_false
+#define ps_main_compiled_PCF_NONE_blood ps_main_compiled_PCF_NONE
+#define ps_main_compiled_PCF_DEFAULT_blood ps_main_compiled_PCF_DEFAULT
+#define ps_main_compiled_PCF_NVIDIA_blood ps_main_compiled_PCF_NVIDIA
+#endif
+
 
 
 technique diffuse
@@ -3304,24 +3369,24 @@ technique diffuse_dynamic
 {
 	pass P0
 	{
-		VertexShader = vs_main_compiled_PCF_NONE_false;
-		PixelShader = ps_main_compiled_PCF_NONE;
+		VertexShader = vs_main_compiled_PCF_NONE_blood;
+		PixelShader = ps_main_compiled_PCF_NONE_blood;
 	}
 }
 technique diffuse_dynamic_SHDW
 {
 	pass P0
 	{
-		VertexShader = vs_main_compiled_PCF_DEFAULT_false;
-		PixelShader = ps_main_compiled_PCF_DEFAULT;
+		VertexShader = vs_main_compiled_PCF_DEFAULT_blood;
+		PixelShader = ps_main_compiled_PCF_DEFAULT_blood;
 	}
 }
 technique diffuse_dynamic_SHDWNVIDIA
 {
 	pass P0
 	{
-		VertexShader = vs_main_compiled_PCF_NVIDIA_false;
-		PixelShader = ps_main_compiled_PCF_NVIDIA;
+		VertexShader = vs_main_compiled_PCF_NVIDIA_blood;
+		PixelShader = ps_main_compiled_PCF_NVIDIA_blood;
 	}
 }
 DEFINE_LIGHTING_TECHNIQUE(diffuse_dynamic, 0, 0, 0, 0, 0)
@@ -3331,8 +3396,8 @@ technique diffuse_dynamic_Instanced
 {
 	pass P0
 	{
-		VertexShader = compile VS_PROFILE vs_main_Instanced(PCF_NONE, false);
-		PixelShader = ps_main_compiled_PCF_NONE;
+		VertexShader = compile VS_PROFILE vs_main_Instanced(PCF_NONE, false, WSE2_AGENT_BLOOD);
+		PixelShader = ps_main_compiled_PCF_NONE_blood;
 	}
 }
 
@@ -3340,8 +3405,8 @@ technique diffuse_dynamic_Instanced_SHDW
 {
 	pass P0
 	{
-		VertexShader = compile VS_PROFILE vs_main_Instanced(PCF_DEFAULT, false);
-		PixelShader = ps_main_compiled_PCF_DEFAULT;
+		VertexShader = compile VS_PROFILE vs_main_Instanced(PCF_DEFAULT, false, WSE2_AGENT_BLOOD);
+		PixelShader = ps_main_compiled_PCF_DEFAULT_blood;
 	}
 }
 
@@ -3349,8 +3414,8 @@ technique diffuse_dynamic_Instanced_SHDWNVIDIA
 {
 	pass P0
 	{
-		VertexShader = compile VS_PROFILE_EXT vs_main_Instanced(PCF_NVIDIA, false);
-		PixelShader = ps_main_compiled_PCF_NVIDIA;
+		VertexShader = compile VS_PROFILE_EXT vs_main_Instanced(PCF_NVIDIA, false, WSE2_AGENT_BLOOD);
+		PixelShader = ps_main_compiled_PCF_NVIDIA_blood;
 	}
 }
 
@@ -6902,9 +6967,16 @@ technique faceshader_skin_simple_SHDWNVIDIA
 DEFINE_LIGHTING_TECHNIQUE(faceshader_high_specular, 0, 1, 0, 0, 0)	
 
 ////////////////////////////////////////
-VS_OUTPUT vs_main_skin (float4 vPosition : POSITION, float3 vNormal : NORMAL, float2 tc : TEXCOORD0, float4 vColor : COLOR, float4 vBlendWeights : BLENDWEIGHT, float4 vBlendIndices : BLENDINDICES, uniform const int PcfMode)
+VS_OUTPUT vs_main_skin (float4 vPosition : POSITION, float3 vNormal : NORMAL, float2 tc : TEXCOORD0, float4 vColor : COLOR, float4 vBlendWeights : BLENDWEIGHT, float4 vBlendIndices : BLENDINDICES, uniform const int PcfMode, uniform const bool use_blood)
 {
 	INITIALIZE_OUTPUT(VS_OUTPUT, Out);
+
+#if defined (SHADER_MODEL_3)
+	// vPosition is the bind pose already: it is what skinning_deform consumes below and what
+	// the engine measured the hit against, so nothing is computed or sent for it.
+	if (use_blood)
+		Out.BindPos = vPosition.xyz;
+#endif
 
 	float4 vObjectPos = skinning_deform(vPosition, vBlendWeights, vBlendIndices);
 	
@@ -6966,24 +7038,24 @@ technique skin_diffuse
 {
 	pass P0
 	{
-		VertexShader = compile VS_PROFILE vs_main_skin(PCF_NONE);
-		PixelShader = ps_main_compiled_PCF_NONE;
+		VertexShader = compile VS_PROFILE vs_main_skin(PCF_NONE, WSE2_AGENT_BLOOD);
+		PixelShader = ps_main_compiled_PCF_NONE_blood;
 	}
 }
 technique skin_diffuse_SHDW
 {
 	pass P0
 	{
-		VertexShader = compile VS_PROFILE vs_main_skin(PCF_DEFAULT);
-		PixelShader = ps_main_compiled_PCF_DEFAULT;
+		VertexShader = compile VS_PROFILE vs_main_skin(PCF_DEFAULT, WSE2_AGENT_BLOOD);
+		PixelShader = ps_main_compiled_PCF_DEFAULT_blood;
 	}
 }
 technique skin_diffuse_SHDWNVIDIA
 {
 	pass P0
 	{
-		VertexShader = compile VS_PROFILE_EXT vs_main_skin(PCF_NVIDIA);
-		PixelShader = ps_main_compiled_PCF_NVIDIA;
+		VertexShader = compile VS_PROFILE_EXT vs_main_skin(PCF_NVIDIA, WSE2_AGENT_BLOOD);
+		PixelShader = ps_main_compiled_PCF_NVIDIA_blood;
 	}
 }
 
