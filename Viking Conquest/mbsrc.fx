@@ -1231,6 +1231,29 @@ sampler FoamTextureSampler : register(fx_CubicTextureSampler_RegisterS) = sample
 static const float WATER_FOAM_NOISE_SCALE = 6.0f;
 static const float WATER_FOAM_NOISE_SPEED = 0.05f;
 static const float WATER_FOAM_ALONG_SHORE = 1.0f / 9.0f;
+// How far the surf line may wander across its own ramp, in the units wet is measured in -
+// one is the whole width of the band - and at what wavelength along the shore. Fractions of
+// the band and not metres on purpose: the same numbers then suit a hand's width of surf on a
+// steep bank and a wide one on a shelving beach.
+//
+// The fine figure is dithering and answers the depth target's quantisation; the broad one
+// answers the straight runs the terrain's own triangles draw, and wants to be long enough to
+// bend one - eleven metres puts three or four bends in a forty metre stretch.
+static const float WATER_FOAM_MEANDER = 0.35f;
+// In the water's own UV, where a unit is about eleven metres - so these two are bends of
+// roughly sixteen and twelve - and in metres along the shore for the third.
+static const float WATER_FOAM_MEANDER_SCALE = 4.5f;
+static const float WATER_FOAM_MEANDER_SHORE = 0.33f;
+// How far the swell is allowed to carry the water line, in WIDTHS OF THE BAND itself. The
+// run-up is worth having - a band pinned to a line of constant depth reads as a painted
+// stripe - but the metres a wave moves that line by are its height divided by the SLOPE of
+// the beach, and on a shelf that is many band widths: the band leaves the shore in the
+// troughs and comes back in the crests. And since the swell arrives per VERTEX, a wave
+// sampled once per triangle is a saw rather than a sine, so the band leaves in TEETH.
+//
+// Squashed rather than clipped - x/(1+x) keeps a small movement exactly and bends a large one
+// into the ceiling - because a clamp would draw a hard line of its own wherever it saturated.
+static const float WATER_FOAM_SWELL_MAX = 0.35f;
 // How tight the sun's reflection is. A hundred is about a degree, which is the sun.
 static const float WATER_GLINT_POWER = 100.0f;
 #endif
@@ -2345,7 +2368,18 @@ VS_OUTPUT_WATER vs_main_water(float4 vPosition : POSITION, float3 vNormal : NORM
 		Out.projCoord.xy = (float2(Out.Pos.x, -Out.Pos.y)+Out.Pos.w)/2;
 		Out.projCoord.xy += (vDepthRT_HalfPixel_ViewportSizeInv.xy * Out.Pos.w);
 		Out.projCoord.zw = Out.Pos.zw;
+#if defined (SHADER_MODEL_3)
+		// The RESTING surface, the wave taken back out of it: the fade wants the water at
+		// rest - a waterline drawn against the crest pulses with every one of them - and the
+		// foam adds the swell back itself out of Tex0.z. Leaving the wave in here counted it
+		// twice in the band, which is most of why the band had teeth.
+		//
+		// Behind the guard because wave_height is ours: the module's own wave is its line
+		// above, and what we read off it exists only where the foam does.
+		Out.Depth.x = (Out.Pos.z - wave_height * matWorldViewProj._m22) * far_clip_Inv;
+#else
 		Out.Depth.x = Out.Pos.z * far_clip_Inv;
+#endif
 	}
 	
 	
@@ -2572,23 +2606,67 @@ PS_OUTPUT ps_main_water( VS_OUTPUT_WATER In, uniform const bool use_high, unifor
 			// along the VIEW RAY, so lying the camera down crosses more of it for the same depth.
 			// Without the cosine the band widens and slides as the camera moves.
 			float view_up = saturate(normalize(In.ViewOffset.xyz).z);
-			float wet = saturate((depth - In.Depth.x - In.Tex0.z) * view_up * vWse2Foam.x);
-			float surf = wet * (1.0f - wet) * 4.0f;
+			// What the swell has done to the water line, in widths of the band, and squashed
+			// into a ceiling of a fraction of one - see WATER_FOAM_SWELL_MAX for why it cannot be
+			// taken whole.
+			float swell = In.Tex0.z * view_up * vWse2Foam.x;
+			swell = (WATER_FOAM_SWELL_MAX * swell) / (WATER_FOAM_SWELL_MAX + abs(swell));
 
-			// How much surf this stretch is allowed at all, measured by the engine when it built
-			// the surface. A gate, not the white itself; zero is the carrying default.
-			float foam_gate = In.ViewOffset.w;
+			float wet_distance = (depth - In.Depth.x) * view_up * vWse2Foam.x - swell;
 
 			// The noise moves the edge rather than dimming it: multiplied in it could only make
 			// the band fainter, while shifted it makes the edge wander, and the gaps fall out of
-			// the same operation. Two octaves, because one cannot do both jobs - the fine one
-			// roughens the edge, the slow broad one breaks the band into stretches.
+			// the same operation where the shift pushes the ramp below its own foot. Two channels
+			// each, because one reads as stripes along the map's grain.
+			//
+			// And two octaves, because one cannot do both jobs: the fine one roughens the edge,
+			// the slow broad one breaks the band into stretches - which is most of the difference
+			// between surf and a line drawn along the shore.
 			float2 foam_fine = tex2D(NormalTextureSampler, In.Tex0.xy * WATER_FOAM_NOISE_SCALE
 				- time_var * WATER_FOAM_NOISE_SPEED).ag;
 			float2 foam_broad = tex2D(NormalTextureSampler, In.Tex0.xy * (WATER_FOAM_NOISE_SCALE * 0.27f)
 				+ time_var * (WATER_FOAM_NOISE_SPEED * 0.4f)).ag;
 			float foam_wander = (foam_fine.x + foam_fine.y) * 0.35f
 				+ (foam_broad.x + foam_broad.y) * 0.65f - 1.0f;
+
+			// And the meander, written out of sines rather than fetched. Everything this pass
+			// could perturb the shore with is an ART ASSET - the ripple map above is the only
+			// noise it has - and an asset magnified to the scale at which a straight run reads
+			// as straight stamps ITS shape along the beach instead of breaking ours. A ripple
+			// map that happens to be a herringbone paints herringbones on the water line, which
+			// is what the frame showed. Three sines carry no shape of their own.
+			//
+			// Two coordinates, because either alone is degenerate: Tex0.w is distance along a
+			// FIXED diagonal, so a shore running along it would get a constant and no meander,
+			// while the water's own UV is world XY scaled and a term in each of x and y cannot
+			// fail that way. The clock is added to the phase, so the bends drift rather than
+			// stand - slowly, these being the shape of the shore and not its ripple.
+			float3 meander_phase = float3(In.Tex0.xy * WATER_FOAM_MEANDER_SCALE,
+					In.Tex0.w * WATER_FOAM_MEANDER_SHORE)
+				+ time_var * float3(0.05f, -0.07f, 0.04f);
+			float foam_meander = sin(meander_phase.x) * 0.42f
+				+ sin(meander_phase.y * 1.37f) * 0.33f
+				+ sin(meander_phase.z) * 0.25f;
+
+			// And all of it goes into the DISTANCE, which is the correction rather than a new
+			// knob. Added to foam_edge below it can only raise and lower the whole profile: the
+			// band widens and narrows and breaks into stretches - it breathes - while its centre
+			// line stays exactly where the terrain drew it, straight segments, square corners and
+			// all. Added to the distance it is a shift along the gradient of wet, which on a
+			// shore IS a shift across it, and the line meanders.
+			float wet = saturate(wet_distance + foam_meander * WATER_FOAM_MEANDER);
+			float surf = wet * (1.0f - wet) * 4.0f;
+
+			// And how much surf this stretch of water is allowed at all, measured by the engine
+			// when it built the surface: how near the shore, times whether the body is open water
+			// rather than a puddle. That is all the vertices are asked for - a gate, not the white
+			// itself. Zero is the carrying default: water nobody measured, and every mesh read
+			// from a resource, has no second colour.
+			float foam_gate = In.ViewOffset.w;
+
+			// The two texture octaves keep the job a shift of the RESULT does better than a
+			// shift of the distance, and only that one: the gaps, where the profile is pushed
+			// below its own foot and the band stops for a stretch.
 			float foam_edge = saturate(surf * foam_gate + foam_wander * 0.45f);
 
 			// And the tile, read in SHORE space rather than world space: across the band the
@@ -2936,7 +3014,18 @@ VS_OUTPUT_PARALLAX_WATER vs_parallax_water(float4 vPosition : POSITION, float3 v
 		Out.projCoord.xy = (float2(Out.Pos.x, -Out.Pos.y)+Out.Pos.w)/2;
 		Out.projCoord.xy += (vDepthRT_HalfPixel_ViewportSizeInv.xy * Out.Pos.w);
 		Out.projCoord.zw = Out.Pos.zw;
+#if defined (SHADER_MODEL_3)
+		// The RESTING surface, the wave taken back out of it: the fade wants the water at
+		// rest - a waterline drawn against the crest pulses with every one of them - and the
+		// foam adds the swell back itself out of Tex0.z. Leaving the wave in here counted it
+		// twice in the band, which is most of why the band had teeth.
+		//
+		// Behind the guard because wave_height is ours: the module's own wave is its line
+		// above, and what we read off it exists only where the foam does.
+		Out.Depth.x = (Out.Pos.z - wave_height * matWorldViewProj._m22) * far_clip_Inv;
+#else
 		Out.Depth.x = Out.Pos.z * far_clip_Inv;
+#endif
 	}
 	
 	
@@ -3200,16 +3289,67 @@ PS_OUTPUT ps_parallax_water( VS_OUTPUT_PARALLAX_WATER In, uniform const bool use
 			// through and a hull sits at the outer zero rather than at the peak. Turned upright
 			// first, because the depth pass measures along the view ray.
 			float view_up = saturate(normalize(In.ViewOffset.xyz).z);
-			float wet = saturate((depth - In.Depth.x - In.Tex0.z) * view_up * vWse2Foam.x);
-			float surf = wet * (1.0f - wet) * 4.0f;
-			float foam_gate = In.ViewOffset.w;
+			// What the swell has done to the water line, in widths of the band, and squashed
+			// into a ceiling of a fraction of one - see WATER_FOAM_SWELL_MAX for why it cannot be
+			// taken whole.
+			float swell = In.Tex0.z * view_up * vWse2Foam.x;
+			swell = (WATER_FOAM_SWELL_MAX * swell) / (WATER_FOAM_SWELL_MAX + abs(swell));
 
-			float2 foam_fine = tex2D(Diffuse2Sampler, In.Tex0.xy * WATER_FOAM_NOISE_SCALE
+			float wet_distance = (depth - In.Depth.x) * view_up * vWse2Foam.x - swell;
+
+			// The noise moves the edge rather than dimming it: multiplied in it could only make
+			// the band fainter, while shifted it makes the edge wander, and the gaps fall out of
+			// the same operation where the shift pushes the ramp below its own foot. Two channels
+			// each, because one reads as stripes along the map's grain.
+			//
+			// And two octaves, because one cannot do both jobs: the fine one roughens the edge,
+			// the slow broad one breaks the band into stretches - which is most of the difference
+			// between surf and a line drawn along the shore.
+			float2 foam_fine = tex2D(NormalTextureSampler, In.Tex0.xy * WATER_FOAM_NOISE_SCALE
 				- time_var * WATER_FOAM_NOISE_SPEED).ag;
-			float2 foam_broad = tex2D(Diffuse2Sampler, In.Tex0.xy * (WATER_FOAM_NOISE_SCALE * 0.27f)
+			float2 foam_broad = tex2D(NormalTextureSampler, In.Tex0.xy * (WATER_FOAM_NOISE_SCALE * 0.27f)
 				+ time_var * (WATER_FOAM_NOISE_SPEED * 0.4f)).ag;
 			float foam_wander = (foam_fine.x + foam_fine.y) * 0.35f
 				+ (foam_broad.x + foam_broad.y) * 0.65f - 1.0f;
+
+			// And the meander, written out of sines rather than fetched. Everything this pass
+			// could perturb the shore with is an ART ASSET - the ripple map above is the only
+			// noise it has - and an asset magnified to the scale at which a straight run reads
+			// as straight stamps ITS shape along the beach instead of breaking ours. A ripple
+			// map that happens to be a herringbone paints herringbones on the water line, which
+			// is what the frame showed. Three sines carry no shape of their own.
+			//
+			// Two coordinates, because either alone is degenerate: Tex0.w is distance along a
+			// FIXED diagonal, so a shore running along it would get a constant and no meander,
+			// while the water's own UV is world XY scaled and a term in each of x and y cannot
+			// fail that way. The clock is added to the phase, so the bends drift rather than
+			// stand - slowly, these being the shape of the shore and not its ripple.
+			float3 meander_phase = float3(In.Tex0.xy * WATER_FOAM_MEANDER_SCALE,
+					In.Tex0.w * WATER_FOAM_MEANDER_SHORE)
+				+ time_var * float3(0.05f, -0.07f, 0.04f);
+			float foam_meander = sin(meander_phase.x) * 0.42f
+				+ sin(meander_phase.y * 1.37f) * 0.33f
+				+ sin(meander_phase.z) * 0.25f;
+
+			// And all of it goes into the DISTANCE, which is the correction rather than a new
+			// knob. Added to foam_edge below it can only raise and lower the whole profile: the
+			// band widens and narrows and breaks into stretches - it breathes - while its centre
+			// line stays exactly where the terrain drew it, straight segments, square corners and
+			// all. Added to the distance it is a shift along the gradient of wet, which on a
+			// shore IS a shift across it, and the line meanders.
+			float wet = saturate(wet_distance + foam_meander * WATER_FOAM_MEANDER);
+			float surf = wet * (1.0f - wet) * 4.0f;
+
+			// And how much surf this stretch of water is allowed at all, measured by the engine
+			// when it built the surface: how near the shore, times whether the body is open water
+			// rather than a puddle. That is all the vertices are asked for - a gate, not the white
+			// itself. Zero is the carrying default: water nobody measured, and every mesh read
+			// from a resource, has no second colour.
+			float foam_gate = In.ViewOffset.w;
+
+			// The two texture octaves keep the job a shift of the RESULT does better than a
+			// shift of the distance, and only that one: the gaps, where the profile is pushed
+			// below its own foot and the band stops for a stretch.
 			float foam_edge = saturate(surf * foam_gate + foam_wander * 0.45f);
 
 			float foam_tile = tex2D(FoamTextureSampler,
@@ -3380,7 +3520,18 @@ VS_OUTPUT_PARALLAX_WATER vs_outer_terrain_water(float4 vPosition : POSITION, flo
 		Out.projCoord.xy = (float2(Out.Pos.x, -Out.Pos.y)+Out.Pos.w)/2;
 		Out.projCoord.xy += (vDepthRT_HalfPixel_ViewportSizeInv.xy * Out.Pos.w);
 		Out.projCoord.zw = Out.Pos.zw;
+#if defined (SHADER_MODEL_3)
+		// The RESTING surface, the wave taken back out of it: the fade wants the water at
+		// rest - a waterline drawn against the crest pulses with every one of them - and the
+		// foam adds the swell back itself out of Tex0.z. Leaving the wave in here counted it
+		// twice in the band, which is most of why the band had teeth.
+		//
+		// Behind the guard because wave_height is ours: the module's own wave is its line
+		// above, and what we read off it exists only where the foam does.
+		Out.Depth.x = (Out.Pos.z - wave_height * matWorldViewProj._m22) * far_clip_Inv;
+#else
 		Out.Depth.x = Out.Pos.z * far_clip_Inv;
+#endif
 	}
 	
 	
@@ -3643,16 +3794,67 @@ PS_OUTPUT ps_parallax_water2( VS_OUTPUT_PARALLAX_WATER In, uniform const bool us
 			// through and a hull sits at the outer zero rather than at the peak. Turned upright
 			// first, because the depth pass measures along the view ray.
 			float view_up = saturate(normalize(In.ViewOffset.xyz).z);
-			float wet = saturate((depth - In.Depth.x - In.Tex0.z) * view_up * vWse2Foam.x);
-			float surf = wet * (1.0f - wet) * 4.0f;
-			float foam_gate = In.ViewOffset.w;
+			// What the swell has done to the water line, in widths of the band, and squashed
+			// into a ceiling of a fraction of one - see WATER_FOAM_SWELL_MAX for why it cannot be
+			// taken whole.
+			float swell = In.Tex0.z * view_up * vWse2Foam.x;
+			swell = (WATER_FOAM_SWELL_MAX * swell) / (WATER_FOAM_SWELL_MAX + abs(swell));
 
-			float2 foam_fine = tex2D(Diffuse2Sampler, In.Tex0.xy * WATER_FOAM_NOISE_SCALE
+			float wet_distance = (depth - In.Depth.x) * view_up * vWse2Foam.x - swell;
+
+			// The noise moves the edge rather than dimming it: multiplied in it could only make
+			// the band fainter, while shifted it makes the edge wander, and the gaps fall out of
+			// the same operation where the shift pushes the ramp below its own foot. Two channels
+			// each, because one reads as stripes along the map's grain.
+			//
+			// And two octaves, because one cannot do both jobs: the fine one roughens the edge,
+			// the slow broad one breaks the band into stretches - which is most of the difference
+			// between surf and a line drawn along the shore.
+			float2 foam_fine = tex2D(NormalTextureSampler, In.Tex0.xy * WATER_FOAM_NOISE_SCALE
 				- time_var * WATER_FOAM_NOISE_SPEED).ag;
-			float2 foam_broad = tex2D(Diffuse2Sampler, In.Tex0.xy * (WATER_FOAM_NOISE_SCALE * 0.27f)
+			float2 foam_broad = tex2D(NormalTextureSampler, In.Tex0.xy * (WATER_FOAM_NOISE_SCALE * 0.27f)
 				+ time_var * (WATER_FOAM_NOISE_SPEED * 0.4f)).ag;
 			float foam_wander = (foam_fine.x + foam_fine.y) * 0.35f
 				+ (foam_broad.x + foam_broad.y) * 0.65f - 1.0f;
+
+			// And the meander, written out of sines rather than fetched. Everything this pass
+			// could perturb the shore with is an ART ASSET - the ripple map above is the only
+			// noise it has - and an asset magnified to the scale at which a straight run reads
+			// as straight stamps ITS shape along the beach instead of breaking ours. A ripple
+			// map that happens to be a herringbone paints herringbones on the water line, which
+			// is what the frame showed. Three sines carry no shape of their own.
+			//
+			// Two coordinates, because either alone is degenerate: Tex0.w is distance along a
+			// FIXED diagonal, so a shore running along it would get a constant and no meander,
+			// while the water's own UV is world XY scaled and a term in each of x and y cannot
+			// fail that way. The clock is added to the phase, so the bends drift rather than
+			// stand - slowly, these being the shape of the shore and not its ripple.
+			float3 meander_phase = float3(In.Tex0.xy * WATER_FOAM_MEANDER_SCALE,
+					In.Tex0.w * WATER_FOAM_MEANDER_SHORE)
+				+ time_var * float3(0.05f, -0.07f, 0.04f);
+			float foam_meander = sin(meander_phase.x) * 0.42f
+				+ sin(meander_phase.y * 1.37f) * 0.33f
+				+ sin(meander_phase.z) * 0.25f;
+
+			// And all of it goes into the DISTANCE, which is the correction rather than a new
+			// knob. Added to foam_edge below it can only raise and lower the whole profile: the
+			// band widens and narrows and breaks into stretches - it breathes - while its centre
+			// line stays exactly where the terrain drew it, straight segments, square corners and
+			// all. Added to the distance it is a shift along the gradient of wet, which on a
+			// shore IS a shift across it, and the line meanders.
+			float wet = saturate(wet_distance + foam_meander * WATER_FOAM_MEANDER);
+			float surf = wet * (1.0f - wet) * 4.0f;
+
+			// And how much surf this stretch of water is allowed at all, measured by the engine
+			// when it built the surface: how near the shore, times whether the body is open water
+			// rather than a puddle. That is all the vertices are asked for - a gate, not the white
+			// itself. Zero is the carrying default: water nobody measured, and every mesh read
+			// from a resource, has no second colour.
+			float foam_gate = In.ViewOffset.w;
+
+			// The two texture octaves keep the job a shift of the RESULT does better than a
+			// shift of the distance, and only that one: the gaps, where the profile is pushed
+			// below its own foot and the band stops for a stretch.
 			float foam_edge = saturate(surf * foam_gate + foam_wander * 0.45f);
 
 			float foam_tile = tex2D(FoamTextureSampler,
