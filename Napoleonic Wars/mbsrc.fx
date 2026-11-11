@@ -5863,7 +5863,7 @@ DEFINE_STANDART_TECHNIQUE_HIGH( pennon_vertical_shader      ,true, false, false,
 
 
 ///--------
-// DEFINE_STANDART_TECHNIQUE_INSTANCED(tech_name, use_bumpmap, use_skinning, use_specularfactor, use_specularmap, use_aniso, terraincolor, flagwave_type, use_envmap, use_coloredspecmap)	\
+// DEFINE_STANDART_TECHNIQUE_INSTANCED(tech_name, use_bumpmap, use_skinning, use_specularfactor, use_specularmap, use_aniso, terraincolor, flagwave_type, use_envmap, use_coloredspecmap)
 DEFINE_STANDART_TECHNIQUE_INSTANCED( standart_noskin_bump_nospecmap_Instanced, 				        	true, false, true, false, false, true, 0, false, false)
 DEFINE_STANDART_TECHNIQUE_INSTANCED( standart_noskin_nobump_specmap_Instanced, 				        	false, false, true, true , false, true, 0, false, false)
 DEFINE_STANDART_TECHNIQUE_INSTANCED( standart_noskin_nobump_specmap_Instanced_colorspec, 				false, false, true, true , false, true, 0, false, true)
