@@ -6530,6 +6530,15 @@ VS_OUTPUT_STANDART vs_main_standart_face_mod (uniform const int PcfMode,
 {
 	INITIALIZE_OUTPUT(VS_OUTPUT_STANDART, Out);
 
+#if defined (SHADER_MODEL_3)
+	// The bind pose position for the blood decals, in the three free w components of this
+	// very struct - the same three vs_main_standart writes, and never written here.
+	// vPosition is that position already, so nothing is computed or sent for it.
+	Out.SkyLightDir.w = vPosition.x;
+	Out.PointLightSpecular.w = vPosition.y;
+	Out.ViewDir.w = vPosition.z;
+#endif
+
 	
 	float4 vObjectPos;
 	float3 vObjectN, vObjectT, vObjectB;
@@ -6801,6 +6810,26 @@ PS_OUTPUT ps_main_standart_face_mod( VS_OUTPUT_STANDART In, uniform const int Pc
 	//Output.RGBColor = face_NdotL(In.PointLightDir.xyz, normal.xyz) * vLightDiffuse[effective_light_index] * In.PointLightDir.a;
 	//Output.RGBColor.rgb += In.VertexLighting;
 	//Output.RGBColor.a = 1;
+
+
+#if defined (SHADER_MODEL_3)
+	// The same stain the rest of the character already takes, and it belongs here
+	// because these techniques do not only draw faces: the body material `skin` sits
+	// on them too, so every
+	// piece of bare skin an armour leaves open was the one surface in the game a blow
+	// could not mark. The hits were arriving all along - drawBlood walks every mesh of
+	// the skeleton and asks nothing about its material - and this was the only reader
+	// that never looked.
+	//
+	// After the gamma and before the fog, exactly where ps_main_standart has it, so a
+	// stain is the same shade on skin as on the cloth beside it.
+	if (iWse2BloodHitCount > 0)
+	{
+		float3 bindPos = float3(In.SkyLightDir.w, In.PointLightSpecular.w, In.ViewDir.w);
+
+		Output.RGBColor.rgb *= lerp(1.0f, vWse2BloodColor.rgb, blood_coverage(bindPos));
+	}
+#endif
 
 	APPLY_FOG(Output.RGBColor.rgb, In.Fog);
 	return Output;

@@ -6484,6 +6484,13 @@ VS_OUTPUT_STANDART vs_main_standart_face_mod (uniform const int PcfMode,
 {
 	INITIALIZE_OUTPUT(VS_OUTPUT_STANDART, Out);
 
+#if defined (SHADER_MODEL_3)
+	// The bind pose position for the blood decals. BindPos is in this struct already for
+	// the rest of the family and this shader simply never wrote it. Native's packing is
+	// not available here: the three spare w it uses are the sky cube's world normal.
+	Out.BindPos = vPosition.xyz;
+#endif
+
 	
 	float4 vObjectPos;
 	half3 vObjectN, vObjectT, vObjectB;
@@ -6709,6 +6716,26 @@ PS_OUTPUT ps_main_standart_face_mod( VS_OUTPUT_STANDART In, uniform const int Pc
 	//Output.RGBColor = face_NdotL(In.PointLightDir.xyz, normal.xyz) * vLightDiffuse[effective_light_index] * In.PointLightDir.a;
 	//Output.RGBColor.rgb += In.VertexLighting;
 	//Output.RGBColor.a = 1;
+
+
+#if defined (SHADER_MODEL_3)
+	// The same stain the rest of the character already takes, and it belongs here
+	// because these techniques do not only draw faces: the body material `skin` sits
+	// on them too, so every
+	// piece of bare skin an armour leaves open was the one surface in the game a blow
+	// could not mark. The hits were arriving all along - drawBlood walks every mesh of
+	// the skeleton and asks nothing about its material - and this was the only reader
+	// that never looked.
+	//
+	// After the gamma and before the fog, exactly where ps_main_standart has it, so a
+	// stain is the same shade on skin as on the cloth beside it.
+	if (iWse2BloodHitCount > 0)
+	{
+		float3 bindPos = In.BindPos;
+
+		Output.RGBColor.rgb *= lerp(1.0f, vWse2BloodColor.rgb, blood_coverage(bindPos));
+	}
+#endif
 
 	APPLY_FOG(Output.RGBColor.rgb, In.Fog);
 	return Output;
