@@ -211,6 +211,31 @@ float4 g_SSAO_Water;
 // The medium in front of the surface, so the occlusion can be kept off its share of the pixel
 // rather than darkening it along with the surface it belongs to.
 float4 g_SSAO_FogColor;
+// The height term of the fog, which the forward pass folds into the distance and this pass
+// has to fold into it the same way or the two describe different air.
+//
+// x is one over the falloff and y the strength, with zero meaning the scene has none: the
+// multiplier is then exactly one and every frame without height fog comes back bit for bit.
+//
+// Initialised rather than left to the effect, so that an exe older than this file - one that
+// never looks the parameter up at all - gets that multiplier of one as well.
+float4 g_SSAO_HeightFog = float4(0.0f, 0.0f, 0.0f, 0.0f);
+// Where a view space position stands in the height the term above is measured in: xyz are the
+// world z of the three view axes and w the camera's own height above the fog's base. Same
+// construction as g_SSAO_Water, and for the same reason - this pass knows view space and the
+// fog is a statement about world height.
+float4 g_SSAO_HeightFogAxes = float4(0.0f, 0.0f, 0.0f, 0.0f);
+
+// How many times thicker the air is at this position than the density alone says. The forward
+// pass writes this as 1 + strength * exp2(-max(wz - base, 0) / falloff) and folds it into the
+// distance, which is the same as scaling the density by it; the expression is copied rather
+// than approximated, because a fade that disagrees with the fog is the whole defect.
+float ssao_height_fog_thickening(float3 P)
+{
+	float above = dot(P, g_SSAO_HeightFogAxes.xyz) + g_SSAO_HeightFogAxes.w;
+
+	return 1.0f + g_SSAO_HeightFog.y * exp2(-max(above, 0.0f) * g_SSAO_HeightFog.x);
+}
 
 // How far the sampling disc may reach in texture coordinates, whatever the radius in metres
 // works out to. It grows as one over the distance, so close to a wall a half metre is
@@ -344,7 +369,7 @@ float4 ps_main_postFX_ssao(uniform const int numSamples, float2 texCoord: TEXCOO
 	// length of the view space position, and at the edge of a wide field those differ by
 	// enough to see. Density zero leaves the term at one, which is what an engine that
 	// does not send it gets.
-	fade *= exp2(-length(P) * g_SSAO_Settings.z);
+	fade *= exp2(-length(P) * g_SSAO_Settings.z * ssao_height_fog_thickening(P));
 
 	// And stopped altogether where water lies between, which the term above cannot see: that
 	// one fades by the medium the CAMERA is in, and a bottom under two metres of river is
@@ -457,7 +482,8 @@ float4 ps_main_postFX_ssao_apply(float2 texCoord: TEXCOORD0) : COLOR
 	float2 ndc = float2(texCoord.x * 2.0f - 1.0f, 1.0f - texCoord.y * 2.0f);
 	float3 P = float3(ndc.x * g_SSAO_Projection.x, ndc.y * g_SSAO_Projection.y, 1.0f) * dist;
 
-	float3 medium = g_SSAO_FogColor.rgb * (1.0f - exp2(-length(P) * g_SSAO_Settings.z));
+	float3 medium = g_SSAO_FogColor.rgb
+		* (1.0f - exp2(-length(P) * g_SSAO_Settings.z * ssao_height_fog_thickening(P)));
 
 	// And the medium may not be brighter than the pixel it is supposed to be part of.
 	//
