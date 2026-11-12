@@ -225,6 +225,18 @@ float4 g_SSAO_HeightFog = float4(0.0f, 0.0f, 0.0f, 0.0f);
 // construction as g_SSAO_Water, and for the same reason - this pass knows view space and the
 // fog is a statement about world height.
 float4 g_SSAO_HeightFogAxes = float4(0.0f, 0.0f, 0.0f, 0.0f);
+// The three powers the forward pass raises the fog factor to, and in w whether it does.
+// Under water that pass takes the colours out in order rather than greying the view, and
+// the share of the pixel the medium owns is therefore a different fraction in each
+// channel - at the measured 3.02, 1.43 and 1.00 and a factor of a half it is .877, .629
+// and .500, where one grey factor says .500 for all three and hands the occlusion red the
+// frame has already taken away.
+//
+// Blended rather than branched, exactly as the forward pass blends it and for the same
+// reason: a flattened branch would hand every dry pixel pow(x, 1), which is the identity
+// in arithmetic and not in the last bit of a log and an exponential. With the flag down
+// the factor comes back untouched, so every scene above water is bit for bit what it was.
+float4 g_SSAO_FogTint = float4(1.0f, 1.0f, 1.0f, 0.0f);
 
 // How many times thicker the air is at this position than the density alone says. The forward
 // pass writes this as 1 + strength * exp2(-max(wz - base, 0) / falloff) and folds it into the
@@ -482,8 +494,9 @@ float4 ps_main_postFX_ssao_apply(float2 texCoord: TEXCOORD0) : COLOR
 	float2 ndc = float2(texCoord.x * 2.0f - 1.0f, 1.0f - texCoord.y * 2.0f);
 	float3 P = float3(ndc.x * g_SSAO_Projection.x, ndc.y * g_SSAO_Projection.y, 1.0f) * dist;
 
+	float visibility = exp2(-length(P) * g_SSAO_Settings.z * ssao_height_fog_thickening(P));
 	float3 medium = g_SSAO_FogColor.rgb
-		* (1.0f - exp2(-length(P) * g_SSAO_Settings.z * ssao_height_fog_thickening(P)));
+		* (1.0f - lerp(visibility, pow(visibility, g_SSAO_FogTint.rgb), g_SSAO_FogTint.w));
 
 	// And the medium may not be brighter than the pixel it is supposed to be part of.
 	//
