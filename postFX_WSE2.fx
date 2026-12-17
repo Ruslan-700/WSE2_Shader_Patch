@@ -197,7 +197,7 @@ technique postFX_postprocess { pass P0 { VertexShader = postprocess_vertex_shade
 #if PS_3
 
 float4 g_SSAO_Projection;	// xy: tan(fov/2) per axis, zw: far - near, and near
-float4 g_SSAO_Settings;		// x: radius in metres, y: strength, z: fog density, w: unused
+float4 g_SSAO_Settings;		// x: radius in metres, y: strength, z: fog density, w: frame number under temporal AA, else 0
 // The water surface as a plane, in the terms this pass works in: xyz turn a view space
 // position into its height above that plane, w being the camera's own height above it.
 //
@@ -301,17 +301,23 @@ float4 ssao_view_sample(float2 tex)
 	return float4(float3(ndc.x * g_SSAO_Projection.x, ndc.y * g_SSAO_Projection.y, 1.0f) * distance, depth);
 }
 
-// numSamples is uniform const so each technique compiles its own unrolled copy. A loop
-// counted by a constant register would be worse than slow: a pixel shader cannot address
-// the kernel table relatively, so it would not compile at all.
-float4 ps_main_postFX_ssao(uniform const int numSamples, float2 texCoord: TEXCOORD0) : COLOR
+// What both occlusion passes need before they look for occluders: the position and normal of
+// this pixel, the radius to search in texture coordinates and in metres, and how much of the
+// result the frame can show at all. False means none of it - the sky, or a pixel the distance,
+// the fog or the water has faded out entirely - and the pass writes no occlusion.
+bool ssao_prepare(float2 texCoord, out float3 P, out float3 N, out float2 radius, out float worldRadius, out float fade)
 {
 	float4 center = ssao_view_sample(texCoord);
-	float3 P = center.xyz;
+
+	P = center.xyz;
+	N = float3(0.0f, 0.0f, -1.0f);
+	radius = 0.0f;
+	worldRadius = 0.0f;
+	fade = 0.0f;
 
 	// The sky never writes the depth target, so nothing here can be occluded.
 	if (center.w <= 0.0001f)
-		return 1.0f;
+		return false;
 
 	// The normal used to come from ddx/ddy of the position. At a silhouette those straddle
 	// the discontinuity and give a normal belonging to neither surface, which is what drew a
@@ -330,7 +336,7 @@ float4 ps_main_postFX_ssao(uniform const int numSamples, float2 texCoord: TEXCOO
 
 	// deltaX runs right across the screen and deltaY runs down it, and down the screen is
 	// -y here, so this is the order that points the normal back at the camera.
-	float3 N = normalize(cross(deltaX, deltaY));
+	N = normalize(cross(deltaX, deltaY));
 
 	// The frustum is 2 * z * tan(fov/2) wide at this depth and that width is 1.0 in texture
 	// coordinates, so the radius in metres becomes a radius in texture coordinates by
@@ -352,20 +358,14 @@ float4 ps_main_postFX_ssao(uniform const int numSamples, float2 texCoord: TEXCOO
 	// SSAO_MAX_SCREEN_RADIUS at the eye and falls from there - so the sample spacing that
 	// the clamp existed to bound is still bounded.
 	float nearLimit = g_SSAO_Settings.x / (2.0f * SSAO_MAX_SCREEN_RADIUS * g_SSAO_Projection.x);
-	float worldRadius = g_SSAO_Settings.x * P.z / (P.z + nearLimit);
-	float2 radius = worldRadius / (2.0f * P.z * g_SSAO_Projection.xy);
-
-	// How far a sample may be before it counts as a different object rather than an
-	// occluder. It follows the radius actually sampled at this pixel, not the configured
-	// one: a fixed distance in metres against a radius that varies with depth is a second
-	// way for the occlusion to change character partway up the ground.
-	float reach = worldRadius * 3.0f;
+	worldRadius = g_SSAO_Settings.x * P.z / (P.z + nearLimit);
+	radius = worldRadius / (2.0f * P.z * g_SSAO_Projection.xy);
 
 	// Faded rather than cut, and the early out sits exactly where the fade reaches zero,
 	// so the two agree and no line is drawn across the ground where one takes over from
 	// the other. Distance is screen coherent, so the branch is taken by whole regions of
 	// the frame at once, which is the case a pixel shader branch is actually good at.
-	float fade = saturate((radius.x / g_HalfPixel_ViewportSizeInv.z - SSAO_MIN_TEXELS)
+	fade = saturate((radius.x / g_HalfPixel_ViewportSizeInv.z - SSAO_MIN_TEXELS)
 		/ (SSAO_FULL_TEXELS - SSAO_MIN_TEXELS));
 
 	// And faded again by how much of this surface the fog lets through, because the
@@ -412,12 +412,35 @@ float4 ps_main_postFX_ssao(uniform const int numSamples, float2 texCoord: TEXCOO
 	// can show rather than zero: below a 255th of full strength the darkening does not
 	// exist in an eight bit channel. So there is still no line where it takes over, which
 	// is the property the distance fade was built around and must not lose.
-	if (fade <= 0.004f)
+	return fade > 0.004f;
+}
+
+// numSamples is uniform const so each technique compiles its own unrolled copy. A loop
+// counted by a constant register would be worse than slow: a pixel shader cannot address
+// the kernel table relatively, so it would not compile at all.
+float4 ps_main_postFX_ssao(uniform const int numSamples, float2 texCoord: TEXCOORD0) : COLOR
+{
+	float3 P, N;
+	float2 radius;
+	float worldRadius, fade;
+
+	if (!ssao_prepare(texCoord, P, N, radius, worldRadius, fade))
 		return 1.0f;
+
+	// How far a sample may be before it counts as a different object rather than an
+	// occluder. It follows the radius actually sampled at this pixel, not the configured
+	// one: a fixed distance in metres against a radius that varies with depth is a second
+	// way for the occlusion to change character partway up the ground.
+	float reach = worldRadius * 3.0f;
 
 	// Turning the kernel by a per pixel angle trades banding for noise, which the blur can
 	// then do something about. Banding it could not.
-	float angle = frac(sin(dot(texCoord, float2(12.9898f, 78.233f))) * 43758.5453f) * 6.2831853f;
+	//
+	// Under temporal antialiasing the occlusion goes into the scene before it, and the turn
+	// moves on by the golden angle each frame, so the history holds many kernels at every
+	// pixel rather than the same one. Without it the frame number is zero and nothing moves.
+	float angle = frac(sin(dot(texCoord, float2(12.9898f, 78.233f))) * 43758.5453f) * 6.2831853f
+		+ g_SSAO_Settings.w * 2.3999632f;
 	float2 rot = float2(cos(angle), sin(angle));
 
 	float occlusion = 0.0f;
@@ -446,6 +469,184 @@ float4 ps_main_postFX_ssao(uniform const int numSamples, float2 texCoord: TEXCOO
 	}
 
 	return saturate(1.0f - occlusion * g_SSAO_Settings.y * fade / numSamples);
+}
+
+// Ground truth ambient occlusion (Jimenez et al. 2016, as XeGTAO lays it out). Where the pass
+// above throws samples into a disc and counts how many sit above the surface, this walks a
+// few lines across the screen through the pixel and finds, along each, the highest point on
+// either side - the horizon - and integrates the cosine-weighted visibility between the two
+// horizons exactly. The difference shows where it matters: a flat open surface comes out at
+// exactly one rather than at one less a little noise, the darkening grows with how closed
+// the corner really is rather than with how many samples happened to fall in it, and the
+// halo the disc draws on the ground around a figure becomes a shadow-like falloff under it.
+//
+// Same inputs and the same setup as the disc - one position, one normal from the
+// neighbours, the same radius and the same fade by distance, fog and water - and the same
+// output, a visibility in red, so the blur, the apply pass and the debug view take it
+// unchanged and the two are interchangeable at the one setting.
+//
+// Four slices of three steps on each side: twenty-four depth fetches against the twelve of
+// the disc's higher setting, but each one decides more. Four by three rather than three by
+// four, because what varies most from pixel to pixel is the direction - one blade or one
+// beam lies along one slice and not the next - and with no frames to accumulate over, the
+// variance is all the blur gets to work with. The slices are a loop rather than unrolled -
+// their arithmetic would not fit the instruction slots four times over - and that is safe
+// because nothing inside takes a gradient.
+static const int GTAO_SLICES = 4;
+static const int GTAO_STEPS = 3;
+static const float GTAO_PI = 3.14159265f;
+static const float GTAO_HALF_PI = 1.57079633f;
+
+// How much sooner an occluder that stands out along the view axis stops counting than one
+// beside the pixel (XeGTAO's thin occluder compensation). The horizon is a maximum, so a
+// single grass blade in front of a patch of ground raises it for the whole slice, and grass
+// is nothing but such blades: without this a meadow came out near black and shimmered as
+// the camera moved, a different blade becoming the horizon every frame. A blade is thin
+// along the view and a wall or a crease is not, so stretching the depth part of the
+// distance takes the blades out and leaves corners as they were.
+static const float GTAO_THIN_OCCLUDER = 1.0f;
+
+// acos to within 0.07 degrees, for a fraction of the cost (XeGTAO_FastACos).
+float gtao_acos(float x)
+{
+	float a = abs(x);
+	float r = (-0.156583f * a + GTAO_HALF_PI) * sqrt(1.0f - a);
+
+	return x >= 0.0f ? r : GTAO_PI - r;
+}
+
+float4 ps_main_postFX_gtao(float2 texCoord: TEXCOORD0) : COLOR
+{
+	float3 P, N;
+	float2 radius;
+	float worldRadius, fade;
+
+	if (!ssao_prepare(texCoord, P, N, radius, worldRadius, fade))
+		return 1.0f;
+
+	float3 V = normalize(-P);
+	float2 texel = g_HalfPixel_ViewportSizeInv.zw;
+
+	// A sample counts in full up to two fifths of the radius and fades to nothing at the
+	// radius itself, so something standing just outside does not darken the pixel all at
+	// once as the camera moves - XeGTAO's falloff, at its default proportion.
+	float falloffRange = 0.615f * worldRadius;
+	float falloffMul = -1.0f / falloffRange;
+	float falloffAdd = worldRadius / falloffRange;
+
+	// The steps are squared, crowding them near the pixel where occlusion changes fastest,
+	// and the first is kept at least a pixel and a third out, so it never reads this pixel
+	// back as its own occluder.
+	float minStep = 1.3f * texel.x / radius.x;
+
+	// Two per pixel offsets, one turning the slices and one sliding the steps along them, so
+	// neighbouring pixels look in different directions and the blur averages them into many.
+	//
+	// Not white noise. That is what stood here first, and with this few slices it flickered
+	// across the whole frame as the camera moved: the pattern is fixed to the screen, so every
+	// point of every surface was handed a new set of directions each frame, and white noise
+	// clumps - a 7x7 blur of it still swings by whatever few directions happened to fall in
+	// that window. XeGTAO gets away with it because a temporal filter averages it out over
+	// frames, and there is none here. A 4x4 Bayer pattern visits all sixteen turns in every
+	// 4x4 block, so any window the blur takes holds them all nearly evenly and its average
+	// barely moves when the content under it does.
+	float2 pixel = floor(texCoord / texel);
+	float2 half0 = floor(pixel * 0.5f);
+	float bayer2 = frac(pixel.x * 0.5f + pixel.y * pixel.y * 0.75f);
+	float bayer2Half = frac(half0.x * 0.5f + half0.y * half0.y * 0.75f);
+	float sliceNoise = bayer2Half * 0.25f + bayer2 + 0.03125f;
+
+	// Under temporal antialiasing both offsets move on each frame along an R2 sequence, the
+	// most even way to fill two dimensions one point at a time, and the history averages what
+	// one frame's directions cannot - XeGTAO's own arrangement. Without it the frame number is
+	// zero and the pattern stands still, as described above.
+	sliceNoise = frac(sliceNoise + g_SSAO_Settings.w * 0.7548777f);
+
+	// Interleaved gradient noise for the steps: independent of the pattern above, and spread
+	// evenly along both axes as well.
+	float stepNoise = frac(52.9829189f * frac(dot(pixel, float2(0.06711056f, 0.00583715f))));
+
+	stepNoise = frac(stepNoise + g_SSAO_Settings.w * 0.5698403f);
+
+	float visibility = 0.0f;
+
+	[loop] for (int s = 0; s < GTAO_SLICES; ++s)
+	{
+		float phi = ((float)s + sliceNoise) * (GTAO_PI / GTAO_SLICES);
+		float2 cs;
+
+		sincos(phi, cs.y, cs.x);
+
+		// The direction across the screen, where y runs down, and the same direction in view
+		// space, where y runs up.
+		float2 omega = float2(cs.x, -cs.y) * radius;
+		float3 direction = float3(cs.x, cs.y, 0.0f);
+
+		// The slice is the plane through the eye, the pixel and that direction; the normal is
+		// projected into it, and n is its angle there from the view vector.
+		float3 orthoDirection = direction - dot(direction, V) * V;
+		float3 axis = normalize(cross(orthoDirection, V));
+		float3 projectedNormal = N - axis * dot(N, axis);
+		float projectedLength = length(projectedNormal);
+		float cosN = saturate(dot(projectedNormal, V) / max(projectedLength, 0.0001f));
+		float n = (dot(orthoDirection, projectedNormal) >= 0.0f ? 1.0f : -1.0f) * gtao_acos(cosN);
+
+		// Where the horizon lies with nothing in the way: the surface itself, a quarter turn
+		// either side of its normal.
+		float lowCos0 = cos(n + GTAO_HALF_PI);
+		float lowCos1 = cos(n - GTAO_HALF_PI);
+		float horizonCos0 = lowCos0;
+		float horizonCos1 = lowCos1;
+
+		[unroll] for (int j = 0; j < GTAO_STEPS; ++j)
+		{
+			float t = ((float)j + stepNoise) / GTAO_STEPS;
+
+			t = t * t + minStep;
+
+			// On texel centres, so a step reads one depth rather than a blend of two that
+			// describes no surface.
+			float2 offset = round(omega * t / texel) * texel;
+
+			float4 sample0 = ssao_view_sample(texCoord + offset);
+			float4 sample1 = ssao_view_sample(texCoord - offset);
+			float3 delta0 = sample0.xyz - P;
+			float3 delta1 = sample1.xyz - P;
+			float distance0 = length(delta0);
+			float distance1 = length(delta1);
+			float reach0 = length(float3(delta0.xy, delta0.z * (1.0f + GTAO_THIN_OCCLUDER)));
+			float reach1 = length(float3(delta1.xy, delta1.z * (1.0f + GTAO_THIN_OCCLUDER)));
+
+			// Untouched depth is the sky, which is not a surface and hides nothing.
+			float weight0 = saturate(reach0 * falloffMul + falloffAdd) * step(0.0001f, sample0.w);
+			float weight1 = saturate(reach1 * falloffMul + falloffAdd) * step(0.0001f, sample1.w);
+
+			horizonCos0 = max(horizonCos0, lerp(lowCos0, dot(delta0, V) / max(distance0, 0.0001f), weight0));
+			horizonCos1 = max(horizonCos1, lerp(lowCos1, dot(delta1, V) / max(distance1, 0.0001f), weight1));
+		}
+
+		// A slice nearly edge-on to the normal would otherwise contribute almost nothing and
+		// leave the result to the others alone; XeGTAO's fudge, kept.
+		projectedLength = lerp(projectedLength, 1.0f, 0.05f);
+
+		float h0 = -gtao_acos(horizonCos1);
+		float h1 = gtao_acos(horizonCos0);
+
+		h0 = n + clamp(h0 - n, -GTAO_HALF_PI, GTAO_HALF_PI);
+		h1 = n + clamp(h1 - n, -GTAO_HALF_PI, GTAO_HALF_PI);
+
+		// The cosine-weighted arc between the two horizons, in closed form.
+		float sinN = sin(n);
+		float arc0 = (cosN + 2.0f * h0 * sinN - cos(2.0f * h0 - n)) * 0.25f;
+		float arc1 = (cosN + 2.0f * h1 * sinN - cos(2.0f * h1 - n)) * 0.25f;
+
+		visibility += projectedLength * (arc0 + arc1);
+	}
+
+	visibility = saturate(visibility / GTAO_SLICES);
+
+	// The same strength and the same fade as the disc, applied to what is missing.
+	return saturate(1.0f - (1.0f - visibility) * g_SSAO_Settings.y * fade);
 }
 
 // Separable, and weighted by depth so the occlusion does not bleed across a silhouette.
@@ -523,6 +724,7 @@ float4 ps_main_postFX_ssao_apply(float2 texCoord: TEXCOORD0) : COLOR
 
 technique postFX_ssao		{ pass P0 { VertexShader = vs_main_postFX_compiled; PixelShader = compile ps_3_0 ps_main_postFX_ssao(8); } }
 technique postFX_ssao_high	{ pass P0 { VertexShader = vs_main_postFX_compiled; PixelShader = compile ps_3_0 ps_main_postFX_ssao(12); } }
+technique postFX_gtao		{ pass P0 { VertexShader = vs_main_postFX_compiled; PixelShader = compile ps_3_0 ps_main_postFX_gtao(); } }
 technique postFX_ssao_blurX	{ pass P0 { VertexShader = vs_main_postFX_compiled; PixelShader = compile ps_3_0 ps_main_postFX_ssao_blur(float2(1.0f, 0.0f)); } }
 technique postFX_ssao_blurY	{ pass P0 { VertexShader = vs_main_postFX_compiled; PixelShader = compile ps_3_0 ps_main_postFX_ssao_blur(float2(0.0f, 1.0f)); } }
 // The occlusion on its own, for setting the radius and the strength by eye. It still goes
